@@ -148,18 +148,63 @@ def test_load_gains(tmp_path):
     np.save(tmp_path / "g.npy", g)
     out = load_gains(tmp_path / "g.npy", channels=[1, 3], n_ant=3)
     assert out.dtype == np.complex128
-    np.testing.assert_array_equal(out, np.conj(g[[1, 3]]))           # voltage domain
+    np.testing.assert_array_equal(out, g[[1, 3]])                     # format 2: as stored
+    np.testing.assert_array_equal(load_gains(tmp_path / "g.npy", conjugate=True),
+                                  np.conj(g))                         # format 1
+    # rows read by a stage whose frame starts at channel 1 with 2 channels
+    np.testing.assert_array_equal(load_gains(tmp_path / "g.npy", first_channel=1, num_freq=2),
+                                  g[1:3])
     np.save(tmp_path / "t.npy", np.zeros((4, 3, 2), complex))
     with pytest.raises(ValueError):
         load_gains(tmp_path / "t.npy")
     with pytest.raises(ValueError):
         load_gains(tmp_path / "g.npy", n_ant=4)
+    with pytest.raises(ValueError):
+        load_gains(tmp_path / "g.npy", first_channel=3, num_freq=2)
 
 
-def test_gains_convention_charts_utils_view(tmp_path):
-    """A file solved from the charts-utils view of Kotekan frames corrects the voltages
-    only after conjugation: S = sum conj(v_i) v_j is read by charts-utils as V = x x^H
-    with x = conj(v), so its rank-1 gain is conj(q) for v_obs = q v."""
+def test_load_gains_antenna_subset(tmp_path):
+    """A narrow file needs the antenna of each column (stage option gains_antennas)."""
+    g = (np.arange(8) + 1j).reshape(2, 4).astype(np.complex64)
+    np.save(tmp_path / "g.npy", g)
+    with pytest.raises(ValueError):
+        load_gains(tmp_path / "g.npy", n_ant=8)                       # no silent mapping
+    out = load_gains(tmp_path / "g.npy", n_ant=8, antennas=[0, 1, 4, 5])
+    np.testing.assert_array_equal(out[:, [0, 1, 4, 5]], g)
+    assert np.all(out[:, [2, 3, 6, 7]] == 0)                          # no gain: dropped
+    for bad in ([0, 1, 4], [0, 1, 1, 5], [0, 1, 4, 8]):
+        with pytest.raises(ValueError):
+            load_gains(tmp_path / "g.npy", n_ant=8, antennas=bad)
+
+
+def test_interpolate_missing_gains(tmp_path):
+    """Same rule as tracking.interpolate_gains (and chartsMvdr::interpolate_missing_gains):
+    exact for a delay with linear amplitude inside the solved range, nearest amplitude and
+    edge-delay phase outside; antennas with fewer than two solved channels unchanged."""
+    from charts_mvdr.stage_reference import interpolate_missing_gains
+
+    f = np.arange(64)
+    truth = (2.0 + 0.01 * f) * np.exp(1j * (-2 * np.pi * f / 42.0 + 0.7))
+    g = np.full((64, 3), np.nan, complex)
+    miss = (f < 3) | (f > 58) | ((f >= 20) & (f < 37))
+    g[~miss, 0] = truth[~miss]
+    g[10, 2] = 1 + 1j
+    out, n = interpolate_missing_gains(g)
+    assert n == 3 + 5 + 17
+    near = np.clip(f, 3, 58)
+    np.testing.assert_allclose(np.angle(out[:, 0] / truth), 0, atol=1e-9)
+    np.testing.assert_allclose(np.abs(out[:, 0]), np.abs(truth[near]), rtol=1e-12)
+    assert np.isnan(out[:, 1]).all() and np.isnan(np.delete(out[:, 2], 10)).all()
+    np.save(tmp_path / "g.npy", g.astype(np.complex64))
+    np.testing.assert_allclose(load_gains(tmp_path / "g.npy", interpolate=True)[:, 0],
+                               out[:, 0], rtol=1e-6)
+
+
+@pytest.mark.parametrize("fmt", [1, 2])
+def test_gains_convention_charts_utils_view(tmp_path, fmt):
+    """A rank-1 solution of the charts-utils view of Kotekan frames corrects the voltages
+    as stored for format 2 (V = conj(S) = v v^H, gain q for v_obs = q v) and only after
+    conjugation for format 1 (V = S = x x^H with x = conj(v), gain conj(q))."""
     rng = np.random.default_rng(7)
     n, k = 4, 20000
     q = rng.uniform(0.5, 2.0, n) * np.exp(1j * rng.uniform(-np.pi, np.pi, n))
@@ -167,17 +212,60 @@ def test_gains_convention_charts_utils_view(tmp_path):
     noise = rng.standard_normal((n, k)) + 1j * rng.standard_normal((n, k))
     v = q[:, None] * (s[None, :] + noise)
     S = np.einsum("it,jt->ij", v.conj(), v) / k                            # Kotekan product
-    V = S                                                                  # charts-utils view
+    V = np.conj(S) if fmt == 2 else S                                      # charts-utils view
     evals, evecs = np.linalg.eigh(V)
     g_file = evecs[:, -1] * np.sqrt(evals[-1])                             # rank-1 solution
     np.save(tmp_path / "g.npy", g_file[None, :].astype(np.complex64))
-    g_v = load_gains(tmp_path / "g.npy")[0]
     R = np.einsum("it,jt->ij", v, v.conj()) / k                            # np_correlator
-    good = correct_gains(R, g_v)
-    bad = correct_gains(R, g_file)
     off = ~np.eye(n, dtype=bool)
+    good = correct_gains(R, load_gains(tmp_path / "g.npy", conjugate=(fmt == 1))[0])
+    bad = correct_gains(R, load_gains(tmp_path / "g.npy", conjugate=(fmt == 2))[0])
     assert np.max(np.abs(np.angle(good[off]))) < 0.05
     assert np.max(np.abs(np.angle(bad[off]))) > 0.5
+
+
+def test_loading_ref_min():
+    """delta = loading x smallest eigenvalue of F: on F with eigenvalues {2, 3, 3, 6},
+    min 1.5, noise (median) 1 and absolute 3 give the same weights."""
+    F = np.zeros((4, 4), complex)
+    F[:2, :2] = [[5, 1 + 1j], [1 - 1j, 4]]
+    F[2, 2], F[3, 3] = 3, 2
+    x, y = np.array([0, -0.6, 0, -0.6]), np.array([0, 0, 0.6, 0.6])
+    S = np.repeat((F * KS)[None, None], 6, axis=0)
+    outs = [run_stage(S, [F0], cfg(x, y, half_window=2, loading=ld, loading_ref=ref))
+            for ld, ref in ((1.5, "min"), (1.0, "noise"), (3.0, "absolute"))]
+    for o in outs[:2]:
+        np.testing.assert_allclose(o.weights[0], outs[2].weights[0], rtol=1e-12)
+    low = run_stage(S, [F0], cfg(x, y, half_window=2, loading=1.0, loading_ref="min"))
+    assert not np.allclose(low.weights[0], outs[2].weights[0], rtol=1e-3)
+
+
+def test_failed_channel_keeps_previous_weights():
+    """A channel whose loaded F is not positive definite (all samples blanked, loading
+    min) keeps its previous weights, none before its first success; the other channels
+    are updated; an attempt in which every channel fails is not an update."""
+    S, x, y = scene(n_frames=10, n_chan=2)
+    Sb = S.copy()
+    Sb[:5, 1] = 0                                     # channel 1 blanked in frames 0-4
+    c = cfg(x, y, half_window=2, guard=1, min_frames=2, loading=1.0, loading_ref="min")
+    out = run_stage(Sb, [F0, F0], c)
+    ref = run_stage(S, [F0, F0], c)
+    np.testing.assert_allclose(out.power[:, :, 0], ref.power[:, :, 0], rtol=1e-10)
+    # window of t = {t - 2, t + 2}: first update at t = 2 ({0, 4}, both blanked: channel 1
+    # fails, channel 0 is updated); from t = 3 the window holds an unblanked frame
+    assert out.update_frames[0] == 2 and out.failed == [(2, 1)]
+    assert np.isnan(out.power[1, :3, 1]).all()
+    assert np.isfinite(out.power[1, 3:, 1]).all()
+    assert np.isfinite(out.power[1, 2:, 0]).all()
+    # blanked again later: channel 1 keeps the weights of the last good update
+    Sc = S.copy()
+    Sc[5:, 1] = 0
+    late = run_stage(Sc, [F0, F0], c)
+    i = late.update_frames.index(max(t for t, n in late.failed))
+    np.testing.assert_array_equal(late.weights[i][1], late.weights[i - 1][1])
+    # every channel blanked: no update at all, MVDR NaN everywhere
+    none = run_stage(np.zeros_like(S), [F0, F0], c)
+    assert none.update_frames == [] and np.isnan(none.power[1]).all()
 
 
 def test_load_correlation_stack_roundtrip(tmp_path):
@@ -361,3 +449,67 @@ def test_beam_response_from_stage_weights(tmp_path):
 
 def _fake_positions():
     return grid()
+
+
+def test_compare_script_with_stage_gains_options(tmp_path):
+    """13 reads gains as the stage does: a narrow format-1 file (gains_antennas,
+    conjugate_gains) with a flagged channel (interpolate_gains), loading_ref min. The
+    stage stand-in is the reference; dropping --conjugate-gains must give a mismatch."""
+    import importlib.util
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import h5py
+
+    from charts_mvdr.stage_reference import element_to_antenna, load_correlation_stack
+
+    spec = importlib.util.spec_from_file_location(
+        "tdio", Path(__file__).with_name("test_data_io.py"))
+    tdio = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tdio)
+    S, x, y = scene(n_frames=8, n_chan=3, burst_frame=4)
+    n = x.size
+    ants = list(range(12))                                   # inputs 12-15 have no solution
+    rng = np.random.default_rng(5)
+    g_v = np.ones((3, n), complex)
+    g_v[:, ants] = (1 + 0.2 * rng.random((3, 12))) * np.exp(1j * rng.uniform(-1, 1, 12))
+    ge = g_v[:, element_to_antenna(n)]
+    Sg = np.rint(S * ge[None, :, :, None] * ge.conj()[None, :, None, :])
+    g_file = np.conj(g_v[:, ants]).astype(np.complex64)      # format 1 holds conj(g_v)
+    g_file[1] = np.nan                                       # flagged in the calibration
+    np.save(tmp_path / "g.npy", g_file)
+
+    win, run = tmp_path / "win", tmp_path / "run"
+    (run / "corr").mkdir(parents=True)
+    (run / "mvdr").mkdir()
+    win.mkdir()
+    with h5py.File(win / "w_meta.h5", "w") as f:
+        f["antenna_pos_x_m"], f["antenna_pos_y_m"] = x, y
+        f["frequencies_mhz"] = np.full(3, F0 / 1e6)
+    for t in range(8):
+        tdio.write_astron(run / "corr" / f"corr_{t:07d}.bin", Sg[t])
+    beams = [(-0.1, 0.25), (0.5, 0.2)]
+    gains = load_gains(tmp_path / "g.npy", n_ant=n, conjugate=True, antennas=ants,
+                       num_freq=3, interpolate=True)
+    assert np.isfinite(gains[:, ants]).all() and np.all(gains[:, 12:] == 0)
+    _, Sr = load_correlation_stack(run / "corr", 3, n)
+    c = StageConfig(beams=beams, positions_x_m=x, positions_y_m=y, samples_per_frame=KS,
+                    half_window=3, loading=0.5, loading_ref="min")
+    ref = run_stage(Sr, np.full(3, F0), c, gains=gains)
+    for t in range(8):
+        _write_raw(run / "mvdr" / f"mvdr_power_{t:07d}.bin", ref.power[:, t].astype("<f4").tobytes())
+    for i, t in enumerate(ref.update_frames):
+        hdr = np.array([t, ref.n_window[t]], "<i8").tobytes()
+        _write_raw(run / "mvdr" / f"mvdr_weights_{i:07d}.bin",
+                   hdr + ref.weights[i].astype("<c8").tobytes() + ref.wng[i].astype("<f4").tobytes())
+    root = Path(__file__).resolve().parents[1]
+    base = [sys.executable, str(root / "scripts" / "13_compare_kotekan_mvdr.py"),
+            "--run-dir", str(run), "--window-dir", str(win), "--num-freq", "3",
+            "--num-ant", str(n), "--half-window", "3", "--loading", "0.5", "--loading-ref",
+            "min", "--beams", "-0.1", "0.25", "0.5", "0.2", "--gains", str(tmp_path / "g.npy"),
+            "--gain-antennas", ",".join(map(str, ants)), "--interpolate-gains"]
+    r = subprocess.run(base + ["--conjugate-gains"], capture_output=True, text=True)
+    assert r.returncode == 0 and "MVDR STAGE MATCH" in r.stdout, r.stdout + r.stderr
+    r = subprocess.run(base, capture_output=True, text=True)
+    assert r.returncode == 1 and "MVDR STAGE MISMATCH" in r.stdout, r.stdout + r.stderr

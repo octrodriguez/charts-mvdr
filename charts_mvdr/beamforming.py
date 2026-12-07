@@ -97,7 +97,7 @@ def dft_weights(A: np.ndarray) -> np.ndarray:
     return A / A.shape[1]
 
 
-LOADING_REFS = ("trace", "noise", "absolute")
+LOADING_REFS = ("trace", "noise", "min", "absolute")
 
 
 def noise_floor(R: np.ndarray) -> float:
@@ -107,6 +107,20 @@ def noise_floor(R: np.ndarray) -> float:
     source eigenvalues sit above the median and do not move it.
     """
     return float(np.median(np.linalg.eigvalsh(R)))
+
+
+def loading_delta(R: np.ndarray, loading: float, loading_ref: str) -> float:
+    """Diagonal loading delta = loading x the reference of mvdr_weights (same rule as the
+    Kotekan chartsMVDRBeams stage)."""
+    if loading_ref == "trace":
+        return loading * float(np.real(np.trace(R))) / R.shape[0]
+    if loading_ref == "noise":
+        return loading * noise_floor(R) if loading else 0.0
+    if loading_ref == "min":
+        return loading * max(float(np.linalg.eigvalsh(R)[0]), 0.0) if loading else 0.0
+    if loading_ref == "absolute":
+        return loading
+    raise ValueError(f"loading_ref must be one of {LOADING_REFS}, got {loading_ref!r}")
 
 
 def mvdr_weights(R: np.ndarray, A: np.ndarray, loading: float = 0.0,
@@ -122,20 +136,14 @@ def mvdr_weights(R: np.ndarray, A: np.ndarray, loading: float = 0.0,
                   In the 03_validate_mvdr sweep (N = 64, INR = 20 dB, K = 1536),
                   10-1000 sigma_n^2 stayed within 0.5 dB of the optimum for
                   steering phase errors up to 5 deg rms (30-1000 for 15 deg).
+      "min"       smallest eigenvalue of R, clipped at 0: for small arrays, where
+                  interference lifts the median.
       "absolute"  delta = loading, in the units of R.
     Returns an array with the same shape as A (n_dir, n_ant).
     """
     A = np.atleast_2d(A)
     N = R.shape[0]
-    if loading_ref == "trace":
-        delta = loading * np.real(np.trace(R)) / N
-    elif loading_ref == "noise":
-        delta = loading * noise_floor(R) if loading else 0.0
-    elif loading_ref == "absolute":
-        delta = loading
-    else:
-        raise ValueError(f"loading_ref must be one of {LOADING_REFS}, got {loading_ref!r}")
-    Rl = R + delta * np.eye(N)
+    Rl = R + loading_delta(R, loading, loading_ref) * np.eye(N)
     X = np.linalg.solve(Rl, A.T)                          # (n_ant, n_dir) = R^-1 a
     denom = np.einsum("in,in->n", A.T.conj(), X)          # a^H R^-1 a
     return (X / denom).T

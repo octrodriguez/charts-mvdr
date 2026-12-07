@@ -17,17 +17,19 @@ Weights are recomputed every ``update_every`` frames (and at the first frame
 with enough frames in its window) and held in between; frames before the first
 update are flagged (NaN power). An update is skipped when n_t < min_frames.
 
-Gains files follow the charts-utils convention, x_obs = g x for the visibilities
-V_ab = x_a conj(x_b) that charts-utils reads from Kotekan frames
-(charts_utils.cal.algorithms.apply_gains). charts-utils takes the stored
-S_ij = sum conj(v_i) v_j as V, so x = conj(v) and the voltage-domain gain is
-conj(g): load_gains returns conj(g), as chartsMvdr::load_gains_npy, and the
-covariances R_ij = sum v_i conj(v_j) of this module are corrected as
-G_v^-1 R G_v^-H with G_v = diag(conj(g)). The gains are indexed by logical antenna (the gains
-file order); correlator element e holds antenna n - 1 - e with antenna_order
-"descending" (default, as the baseband frames and cudaDirectBeamTracker) or e
-with "ascending". Antennas whose gain is NaN in a channel are left out of that
-channel (zero weight).
+Gains files are read as the stage reads them (chartsMvdr::load_gains_npy): by default
+the file holds the voltage-domain gain g_v, v_obs = g_v v (charts-utils gains format 2:
+charts-utils reads the stored S_ij = sum conj(v_i) v_j as V = conj(S) = v v^H), and the
+covariances R_ij = sum v_i conj(v_j) of this module are corrected as G_v^-1 R G_v^-H with
+G_v = diag(g_v). Files of format 1 (charts-utils before format 2, which read S itself as V,
+so x = conj(v)) hold conj(g_v) and need conjugate=True (stage option conjugate_gains). The
+gains are indexed by logical antenna (the gains file order); correlator element e holds
+antenna n - 1 - e with antenna_order "descending" (default, as the baseband frames and
+cudaDirectBeamTracker) or e with "ascending". A narrower file needs the logical antenna
+of each column (stage option gains_antennas); other antennas get no gain. Antennas
+whose gain is NaN or zero in a channel are left out of that channel (zero weight), unless
+the missing gains are interpolated (stage option interpolate_gains). A channel whose
+loaded covariance is not positive definite keeps its previous weights.
 
 Every rule here is mirrored by the Kotekan stage; scripts compare the two with a
 floating-point tolerance, not an exact match.
@@ -39,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .beamforming import dft_weights, mvdr_weights, steering_vectors
+from .beamforming import dft_weights, loading_delta, mvdr_weights, steering_vectors
 from .data_io import numbered_files, read_rawfile_payload
 
 
@@ -59,25 +61,73 @@ def element_to_antenna(n: int, antenna_order: str = "descending") -> np.ndarray:
     return n - 1 - e if antenna_order == "descending" else e
 
 
-def load_gains(path, channels=None, n_ant: int | None = None) -> np.ndarray:
-    """Read a gains file (n_freq, n_ant) complex .npy, optionally for some channels.
+def load_gains(path, channels=None, n_ant: int | None = None, conjugate: bool = False,
+               antennas=None, first_channel: int = 0, num_freq: int | None = None,
+               interpolate: bool = False) -> np.ndarray:
+    """Read a gains file (n_freq_file, n_cols) complex .npy as chartsMVDRBeams does.
 
-    The file is a Kotekan gains file (gains format version 1 of charts_mvdr.real_io,
-    written by tools/kotekan_gains.py or tools/apply_test_gains.py); the
-    voltage-domain gains conj(g) are returned (see the module docstring), as the
-    Kotekan loader does.
-    Accepts complex64 or complex128 (returned as complex128). Time-resolved
-    solutions (n_freq, n_ant, n_time) are rejected: average them first
-    (cal_pipeline_gpu --save-avg-gains).
+    Rows [first_channel, first_channel + num_freq) (all from first_channel when num_freq is
+    None; stage options gains_first_channel and the frame's channel count), returned
+    complex128 with one column per logical antenna:
+      * n_cols == n_ant (or n_ant None) without ``antennas``: the file as is;
+      * ``antennas``: one distinct logical antenna per column (stage option
+        gains_antennas), placed in an (n, n_ant) array, 0 (no gain) elsewhere;
+      * any other shape is refused, as by the stage.
+    ``conjugate`` conjugates the values (format-1 files, stage option conjugate_gains);
+    ``interpolate`` fills missing gains along these rows (interpolate_missing_gains, stage
+    option interpolate_gains). ``channels`` then selects rows of the result.
+    Time-resolved solutions (n_freq, n_ant, n_time) are rejected: average them first.
     """
     g = np.load(Path(path))
     if not np.iscomplexobj(g) or g.ndim != 2:
         raise ValueError(f"{path}: expected a complex (n_freq, n_ant) array, got "
                          f"{g.dtype} {g.shape}")
-    if n_ant is not None and g.shape[1] != n_ant:
-        raise ValueError(f"{path}: {g.shape[1]} antennas, expected {n_ant}")
-    g = np.conj(g.astype(np.complex128))
+    g = g.astype(np.complex128)
+    if antennas is not None:
+        antennas = [int(a) for a in antennas]
+        if len(antennas) != g.shape[1]:
+            raise ValueError(f"{path}: {g.shape[1]} columns but {len(antennas)} antennas")
+        if len(set(antennas)) != len(antennas):
+            raise ValueError(f"{path}: repeated antennas in {antennas}")
+        if n_ant is None or min(antennas) < 0 or max(antennas) >= n_ant:
+            raise ValueError(f"{path}: antennas {antennas} outside [0, {n_ant})")
+        full = np.zeros((g.shape[0], n_ant), dtype=np.complex128)
+        full[:, antennas] = g
+        g = full
+    elif n_ant is not None and g.shape[1] != n_ant:
+        raise ValueError(f"{path}: {g.shape[1]} antennas, expected {n_ant} (or give the "
+                         f"antenna of each column)")
+    stop = g.shape[0] if num_freq is None else first_channel + num_freq
+    if first_channel < 0 or stop > g.shape[0]:
+        raise ValueError(f"{path}: {g.shape[0]} channels do not cover rows "
+                         f"{first_channel}-{stop - 1}")
+    g = g[first_channel:stop]
+    if conjugate:
+        g = np.conj(g)
+    if interpolate:
+        g, _ = interpolate_missing_gains(g)
     return g if channels is None else g[np.asarray(channels, dtype=int)]
+
+
+def interpolate_missing_gains(g, n_edge: int = 20):
+    """Fill missing gains (non-finite or zero) per antenna along the rows, as the stage.
+
+    tracking.interpolate_gains(edge="linear", n_edge) with the channel index as abscissa,
+    applied to every antenna with at least two solved channels and at least one missing;
+    other antennas are left unchanged. Returns (filled gains, number of channels changed).
+    """
+    from .tracking import interpolate_gains
+
+    g = np.array(g, dtype=np.complex128)
+    solved = np.isfinite(g) & (g != 0)
+    cols = [a for a in range(g.shape[1]) if 2 <= solved[:, a].sum() < g.shape[0]]
+    changed = np.zeros(g.shape[0], dtype=bool)
+    if cols:
+        filled, mask = interpolate_gains(g[:, cols], np.arange(g.shape[0], dtype=float),
+                                         edge="linear", n_edge=n_edge)
+        g[:, cols] = filled
+        changed = mask.any(axis=1)
+    return g, int(changed.sum())
 
 
 def correct_gains(R: np.ndarray, g: np.ndarray) -> np.ndarray:
@@ -122,6 +172,8 @@ class StageOutput:
     update_frames: list = field(default_factory=list)
     weights: list = field(default_factory=list)   # per update: (n_chan, n_beam, n_ant)
     wng: list = field(default_factory=list)       # per update: (n_chan, n_beam), N ||w||^2
+    failed: list = field(default_factory=list)    # (frame, channels failed) of every attempt
+                                                  # with a failed channel
 
 
 def run_stage(S: np.ndarray, freqs_hz, cfg: StageConfig, gains=None) -> StageOutput:
@@ -164,28 +216,45 @@ def run_stage(S: np.ndarray, freqs_hz, cfg: StageConfig, gains=None) -> StageOut
         D.append(A)
         W_dft.append(dft_weights(A))
 
-    W_mvdr = None
+    W_mvdr = None                      # weights in force (n_chan, n_beam, n_ant)
+    has_w = np.zeros(n_chan, dtype=bool)
     for t in range(n_frames):
         k = window_indices(t, n_frames, cfg.half_window, cfg.guard)
         n_window[t] = k.size
         is_update = (W_mvdr is None) or (t % cfg.update_every == 0)
         if is_update and k.size >= cfg.min_frames:
             Ssum = S[k].sum(axis=0) / (k.size * cfg.samples_per_frame)
-            W_new = np.zeros((n_chan, n_beam, n_ant), dtype=np.complex128)
+            W_new = (np.zeros((n_chan, n_beam, n_ant), dtype=np.complex128) if W_mvdr is None
+                     else W_mvdr.copy())
+            has_new = has_w.copy()
+            updated = failed = 0
             for c in range(n_chan):
                 idx = np.flatnonzero(good[c])
+                if idx.size == 0:
+                    continue
                 F = corrected(Ssum[c], c)[np.ix_(idx, idx)]
-                W_new[c][:, idx] = mvdr_weights(F, D[c], loading=cfg.loading,
-                                                loading_ref=cfg.loading_ref)
-            W_mvdr = W_new
-            out.update_frames.append(t)
-            out.weights.append(W_new)
-            out.wng.append(n_ant_good(good)[:, None] * np.sum(np.abs(W_new) ** 2, axis=-1))
+                Fl = F + loading_delta(F, cfg.loading, cfg.loading_ref) * np.eye(idx.size)
+                try:
+                    np.linalg.cholesky(Fl)
+                except np.linalg.LinAlgError:
+                    failed += 1                  # previous weights stay in force
+                    continue
+                W_new[c] = 0
+                W_new[c][:, idx] = mvdr_weights(Fl, D[c], loading=0.0, loading_ref="absolute")
+                has_new[c] = True
+                updated += 1
+            if failed:
+                out.failed.append((t, failed))
+            if updated or not failed:
+                W_mvdr, has_w = W_new, has_new
+                out.update_frames.append(t)
+                out.weights.append(W_new)
+                out.wng.append(n_ant_good(good)[:, None] * np.sum(np.abs(W_new) ** 2, axis=-1))
         for c in range(n_chan):
             idx = np.flatnonzero(good[c])
             R = corrected(S[t, c], c)[np.ix_(idx, idx)] / cfg.samples_per_frame
             power[0, t, c] = np.real(np.einsum("bi,ij,bj->b", W_dft[c].conj(), R, W_dft[c]))
-            if W_mvdr is not None:
+            if W_mvdr is not None and has_w[c]:
                 w = W_mvdr[c][:, idx]
                 power[1, t, c] = np.real(np.einsum("bi,ij,bj->b", w.conj(), R, w))
     return out

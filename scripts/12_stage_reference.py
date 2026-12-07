@@ -3,9 +3,10 @@
 
 Reads the cudaCorrelatorAstron dumps of CORR_DIR (one frame per dump, in dump
 order), the antenna positions and channel frequencies from the window metadata
-(<window>_meta.h5 in WINDOW_DIR) and optional complex gains (charts-utils .npy,
-(n_freq, n_ant)), and applies charts_mvdr.stage_reference.run_stage: blind local
-covariance window, DFT and MVDR weights, beam power per frame, channel and beam.
+(<window>_meta.h5 in WINDOW_DIR) and optional complex gains (.npy, read as the stage
+reads its gains_file, with the same options), and applies
+charts_mvdr.stage_reference.run_stage: blind local covariance window, DFT and MVDR
+weights, beam power per frame, channel and beam.
 
 Output (npz): power (2, n_frames, n_chan, n_beam) [dft, mvdr], n_window,
 dump_index, channels, freqs_mhz, beams, update_frames, weights
@@ -49,12 +50,22 @@ def parse_args(argv=None):
     ap.add_argument("--min-frames", type=int, default=None)
     ap.add_argument("--update-every", type=int, default=1)
     ap.add_argument("--loading", type=float, default=10.0)
-    ap.add_argument("--loading-ref", default="noise", choices=("noise", "trace", "absolute"))
+    ap.add_argument("--loading-ref", default="noise", choices=("noise", "min", "trace", "absolute"))
     ap.add_argument("--antenna-order", choices=("descending", "ascending"),
                     default="descending",
                     help="logical antenna of correlator element e for the gains file")
     ap.add_argument("--gains", type=Path, default=None,
-                    help="complex (n_freq, n_ant) .npy, charts-utils convention v_obs = g v")
+                    help="complex (n_freq, n_cols) .npy read as the stage reads gains_file: "
+                         "voltage-domain g_v (v_obs = g_v v, charts-utils format 2)")
+    ap.add_argument("--conjugate-gains", action="store_true",
+                    help="format-1 file holding conj(g_v) (stage conjugate_gains: true)")
+    ap.add_argument("--gain-antennas", default=None,
+                    help="logical antenna of each column of a narrower file, e.g. 0,1,32,33 "
+                         "(stage gains_antennas)")
+    ap.add_argument("--gains-first-channel", type=int, default=0,
+                    help="row of the gains file for channel 0 (stage gains_first_channel)")
+    ap.add_argument("--interpolate-gains", action="store_true",
+                    help="fill missing gains along the channels (stage interpolate_gains)")
     ap.add_argument("--chunk", type=int, default=48, help="channels per pass")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
@@ -77,8 +88,12 @@ def main(argv=None):
                       min_frames=args.min_frames, update_every=args.update_every,
                       loading=args.loading, loading_ref=args.loading_ref,
                       antenna_order=args.antenna_order)
-    gains_all = (load_gains(args.gains, n_ant=args.num_ant) if args.gains is not None
-                 else None)
+    gains_all = (load_gains(args.gains, n_ant=args.num_ant, conjugate=args.conjugate_gains,
+                            antennas=(None if args.gain_antennas is None else
+                                      [int(a) for a in args.gain_antennas.split(",")]),
+                            first_channel=args.gains_first_channel, num_freq=args.num_freq,
+                            interpolate=args.interpolate_gains)
+                 if args.gains is not None else None)
 
     powers, weights, wngs = [], [], []
     for i0 in range(0, channels.size, args.chunk):

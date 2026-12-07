@@ -3,7 +3,8 @@
 
 The stage reads the raw Kotekan correlation sums S_ij = sum conj(v_i) v_j in correlator
 element order and works in the voltage domain (simulator steering sign, ENU positions,
-gains conjugated on load). 17_real_nulling.py reads the same frames through charts-utils
+voltage-domain gains: the file as stored for gains format 2, conjugated on load for
+format 1). 17_real_nulling.py reads the same frames through charts-utils
 (logical order, V = S, steering sign -1, gains as in the file). Both must give the same
 beam power up to a global scale (the cube holds sums over the samples of a frame, the
 stage power per sample): this checks the element order, the steering sign and the gains
@@ -21,8 +22,9 @@ prepare  Links a window of frames of a run directory (both frequency blocks, ren
          a chartsAccumulate stage, if any) and the first channel of each block (traced from
          its rawFileWrite stage back to its network handler, or --block-start).
          Positions: logical file, written in correlator element order with
-         --antenna-order. Gains: full-width file (tools/kotekan_gains.py); narrower files
-         are refused because chartsMVDRBeams would map them onto a fixed antenna set.
+         --antenna-order. Gains: full-width file (tools/kotekan_gains.py); its format
+         version (sidecar, or --gains-format) sets conjugate_gains in the config (true for
+         format 1). Narrower files are refused.
          CPU cores: four cores outside those of the run's own pipeline (cpu_affinity,
          dpdk lcores), or --cpu-cores.
 
@@ -56,9 +58,10 @@ from pathlib import Path
 
 import numpy as np
 
+from charts_mvdr import real_io
 from charts_mvdr.stage_reference import element_to_antenna, read_stage_power
 
-LOADING_REF_17 = {"noise": "median"}   # stage loading_ref -> 17_real_nulling.py --loading-ref
+LOADING_REF_17 = {"noise": "median", "min": "min"}   # stage loading_ref -> 17 --loading-ref
 
 
 # --------------------------------------------------------------------------- run config
@@ -176,7 +179,8 @@ def expected_weight_updates(n_frames, half_window, guard, min_frames, update_eve
 def stage_yaml(*, window_dir, file_name, out_dir, n_frames, num_elements, num_local_freq,
                block_size, samples, pool_type, freq_start_mhz, delta_freq_mhz, pos_x, pos_y,
                beams, half_window, guard, min_frames, update_every, loading, loading_ref,
-               gains_file, gains_first_channel, antenna_order, cores) -> str:
+               gains_file, gains_first_channel, conjugate_gains, antenna_order,
+               cores) -> str:
     n_rec = num_elements // block_size
     num_blocks = n_rec * (n_rec + 1) // 2
     n_beam = len(beams)
@@ -260,6 +264,7 @@ mvdr_beams:
   flush_after_frames: {n_frames}
   gains_file: "{Path(gains_file).as_posix()}"
   gains_first_channel: {gains_first_channel}
+  conjugate_gains: {'true' if conjugate_gains else 'false'}
   antenna_order: {antenna_order}
 
 mvdr_power_dump:
@@ -351,6 +356,12 @@ def cmd_prepare(args) -> int:
         print(f"error: {args.gains} has {gains.shape[0]} channels, blocks need "
               f"{max(starts.values()) + n_f}", file=sys.stderr)
         return 1
+    try:
+        gains_format = real_io.read_gains(args.gains, fmt=args.gains_format).convention
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    conjugate_gains = gains_format == 1
     used_ants = [int(a) for a in np.flatnonzero(np.isfinite(gains).any(axis=0))]
     pos = np.load(args.positions)
     if pos.ndim != 2 or pos.shape[0] < n_el or pos.shape[1] < 2:
@@ -398,6 +409,7 @@ def cmd_prepare(args) -> int:
         "min_frames": min_frames, "update_every": args.update_every, "loading": args.loading,
         "loading_ref": args.loading_ref, "antenna_order": args.antenna_order,
         "gains_file": str(Path(args.gains).resolve()), "gain_antennas": used_ants,
+        "gains_format": gains_format, "conjugate_gains": conjugate_gains,
         "positions_file": str(Path(args.positions).resolve()), "cpu_cores": cores,
     }
     for b in blocks:
@@ -412,6 +424,7 @@ def cmd_prepare(args) -> int:
             half_window=args.half_window, guard=args.guard, min_frames=min_frames,
             update_every=args.update_every, loading=args.loading, loading_ref=args.loading_ref,
             gains_file=Path(args.gains).resolve(), gains_first_channel=starts[b],
+            conjugate_gains=conjugate_gains,
             antenna_order=args.antenna_order, cores=cores)
         (bdir / "mvdr.yaml").write_text(yaml_text)
         manifest["blocks"][str(b)] = {"file_name": names[b], "first_channel": starts[b],
@@ -422,7 +435,8 @@ def cmd_prepare(args) -> int:
           f"{samples} samples per frame, metadata {pool}")
     print(f"window: frames {args.first}-{args.first + args.count - 1} -> {win} "
           f"(blocks {blocks}, first channels {[starts[b] for b in blocks]})")
-    print(f"gains: inputs with a solution {used_ants}; CPU cores {cores}")
+    print(f"gains: format {gains_format} (conjugate_gains {str(conjugate_gains).lower()}), "
+          f"inputs with a solution {used_ants}; CPU cores {cores}")
     for b in blocks:
         bdir = (out / f"block{b}").resolve()
         print(f"block {b}: kotekan -c {bdir / 'mvdr.yaml'} -b 127.0.0.1:0 "
@@ -530,6 +544,8 @@ def build_parser():
     p.add_argument("--block-start", default=None,
                    help="First channel per block, e.g. 0:0,1:336 (default: from the run config).")
     p.add_argument("--gains", required=True, help="Full-width gains (tools/kotekan_gains.py).")
+    p.add_argument("--gains-format", type=int, choices=real_io.CONVENTIONS, default=None,
+                   help="Format of a gains file without sidecar: 2 voltage gains, 1 conj(g_v).")
     p.add_argument("--positions", required=True, help="Positions .npy (n, 3), ENU m, logical order.")
     p.add_argument("--beams", required=True, nargs="+", help="Look directions l,m (one per beam).")
     p.add_argument("--half-window", type=int, default=40)
@@ -537,7 +553,7 @@ def build_parser():
     p.add_argument("--min-frames", type=int, default=None)
     p.add_argument("--update-every", type=int, default=1)
     p.add_argument("--loading", type=float, default=10.0)
-    p.add_argument("--loading-ref", default="noise", choices=("noise", "trace", "absolute"))
+    p.add_argument("--loading-ref", default="noise", choices=("noise", "min", "trace", "absolute"))
     p.add_argument("--antenna-order", default="descending", choices=("descending", "ascending"))
     p.add_argument("--freq-start-mhz", type=float, default=None,
                    help="Frequency of channel 0 (default: charts_constants.FREQ).")

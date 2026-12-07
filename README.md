@@ -254,13 +254,17 @@ python scripts/12_stage_reference.py --corr-dir <corr_dir> --window-dir <window_
     --beams <l1> <m1> [<l2> <m2> ...] --out <out.npz> [--half-window 10 --guard 1 --gains <gains.npy>]
 
 # Kotekan MVDR stage on a window and comparison with the reference (GPU, from trig-login01);
-# outputs in $SCRATCH/data/kotekan_mvdr/<label>_<jobid>/{corr,mvdr}, verdict in comparison.txt
+# outputs in $SCRATCH/data/kotekan_mvdr/<label>_<jobid>/{corr,mvdr}, verdict in comparison.txt.
+# Gains options of the stage, passed to both: GAINS, CONJUGATE_GAINS=true (format-1 file, e.g.
+# tools/apply_test_gains.py), GAIN_ANTENNAS=<a,b,...> (narrower file), INTERPOLATE_GAINS=true;
+# LOADING_REF=min. 12 and 13 take the same options (--conjugate-gains, --gain-antennas,
+# --gains-first-channel, --interpolate-gains, --loading-ref min).
 sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,WINDOW_DIR=<window_dir>,BEAMS="<l1> <m1> ...",LABEL=<label> \
     jobs/mvdr_kotekan.sh
 
 # Kotekan MVDR stage on real correlation frames (CPU-only build is enough), checked against
-# 17_real_nulling.py on the same frames. The stage needs a full-width gains file: a file with
-# one column per calibrated antenna would be mapped onto a fixed antenna set.
+# 17_real_nulling.py on the same frames. prepare takes a full-width gains file (one column
+# per correlator input) and sets conjugate_gains from its format (sidecar or --gains-format).
 python tools/kotekan_gains.py --gains <gains_sun_*.npz> \
     --run-metadata <run_dir>/run_metadata_<id>.json --interp-gains --out <gains_full.npy>
 python scripts/18_kotekan_real_mvdr.py prepare --input <run_dir> --first <frame> --count <n> \
@@ -362,10 +366,13 @@ excluded via `.gitignore`.
   so check the positions file first.
 - Gains files of that generation follow `x_obs = g x`, so the voltage-domain gain is
   `conj(g)`. Code that works on such cubes uses `g` (`tracking.run_tracking`,
-  17); code that works on Kotekan voltages or correlations uses `conj(g)`
-  (`stage_reference.load_gains`, the Kotekan loader `chartsMvdr::load_gains_npy`).
-  Verified on the 2026-10-27 Sun transit: the tracker beam is coherent only with
-  measured ENU positions and `conj(g)`.
+  17); code that works on Kotekan correlations uses the voltage-domain gain
+  (`stage_reference.load_gains` and the Kotekan loader `chartsMvdr::load_gains_npy` read it
+  from a version-2 file as stored, and conjugate a version-1 file with `conjugate=True` /
+  `conjugate_gains: true`). Verified on the 2026-10-27 Sun transit: the tracker beam is
+  coherent only with measured ENU positions and `conj(g)` of a version-1 file. The tracker
+  now decodes the voltages in the RFSoC nibble order (Kotekan `3ba8b81e1`), the conjugate
+  of the correlator's; its gain convention there is not verified.
 - Two generations of charts-utils products (`charts_mvdr/real_io.py`). Version 1 (up to
   `4ab71ed`): the two items above. Version 2 (gains `format_version` 2, `cf567b1`): the
   readers conjugate the stored product, `V_ab = v_a conj(v_b)` with the simulator sign,
@@ -376,7 +383,8 @@ excluded via `.gitignore`.
   `.npz` gain file carries its version, and a bare `.npy` needs `--gains-format 1|2`
   (or `format_version` in its sidecar). So `--sign -1` holds for real cubes of both
   generations, and old and new files can be mixed. Kotekan gains files
-  (`tools/kotekan_gains.py`) are always version 1, because the Kotekan loader conjugates.
+  (`tools/kotekan_gains.py`) are version 2 by default (`--format 1` for consumers set to
+  `conjugate_gains: true`); the sidecar records `format_version`.
 - Antenna positions: logical antenna order, ENU metres. The design layout is the
   charts-utils default grid (`default_charts_antenna_positions`: eight antennas per
   east-west row, 0.6 m spacing, index increasing west then north; 4.2 m x 4.2 m for

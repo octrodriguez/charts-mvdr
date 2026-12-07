@@ -49,11 +49,22 @@ def parse_args(argv=None):
     ap.add_argument("--min-frames", type=int, default=None)
     ap.add_argument("--update-every", type=int, default=1)
     ap.add_argument("--loading", type=float, default=10.0)
-    ap.add_argument("--loading-ref", default="noise", choices=("noise", "trace", "absolute"))
+    ap.add_argument("--loading-ref", default="noise", choices=("noise", "min", "trace", "absolute"))
     ap.add_argument("--antenna-order", choices=("descending", "ascending"),
                     default="descending",
                     help="logical antenna of correlator element e for the gains file")
-    ap.add_argument("--gains", type=Path, default=None)
+    ap.add_argument("--gains", type=Path, default=None,
+                    help="complex (n_freq, n_cols) .npy read as the stage reads gains_file: "
+                         "voltage-domain g_v (v_obs = g_v v, charts-utils format 2)")
+    ap.add_argument("--conjugate-gains", action="store_true",
+                    help="format-1 file holding conj(g_v) (stage conjugate_gains: true)")
+    ap.add_argument("--gain-antennas", default=None,
+                    help="logical antenna of each column of a narrower file, e.g. 0,1,32,33 "
+                         "(stage gains_antennas)")
+    ap.add_argument("--gains-first-channel", type=int, default=0,
+                    help="row of the gains file for channel 0 (stage gains_first_channel)")
+    ap.add_argument("--interpolate-gains", action="store_true",
+                    help="fill missing gains along the channels (stage interpolate_gains)")
     ap.add_argument("--chunk", type=int, default=48)
     ap.add_argument("--tol", type=float, default=1e-5)
     ap.add_argument("--out", type=Path, default=None, help="save the stage output as npz")
@@ -80,7 +91,12 @@ def main(argv=None):
                       min_frames=args.min_frames, update_every=args.update_every,
                       loading=args.loading, loading_ref=args.loading_ref,
                       antenna_order=args.antenna_order)
-    gains = load_gains(args.gains, n_ant=na) if args.gains is not None else None
+    gains = (load_gains(args.gains, n_ant=na, conjugate=args.conjugate_gains,
+                        antennas=(None if args.gain_antennas is None else
+                                  [int(a) for a in args.gain_antennas.split(",")]),
+                        first_channel=args.gains_first_channel, num_freq=nf,
+                        interpolate=args.interpolate_gains)
+             if args.gains is not None else None)
 
     ref_p, ref_w, ref_wng = [], [], []
     upd = nwin = None

@@ -191,17 +191,23 @@ def test_kotekan_gains_from_format2_file(data, tmp_path):
     assert r.returncode == 0, r.stderr
     full = np.load(out)
     assert full.shape == (NF, 64) and full.dtype == np.complex64
-    np.testing.assert_allclose(full[:, ANTS], np.conj(g_v), rtol=1e-6)      # the loader conjugates back to g_v
+    np.testing.assert_allclose(full[:, ANTS], g_v, rtol=1e-6)               # format 2: voltage gains
     assert np.isnan(full[:, [a for a in range(64) if a not in ANTS]]).all()
     side = json.loads(out.with_suffix(".json").read_text())
-    assert side["format_version"] == 1 and side["antennas"] == ANTS
+    assert side["format_version"] == 2 and side["antennas"] == ANTS
     assert "1 channels interpolated by the calibration" in side["notes"]
     legacy = tmp_path / "full_v1.npy"
     r = run(TOOL, "--gains", d / "gains_v1.npy", "--gain-antennas", "0,4,32,36", "--gains-format", 1,
             "--num-inputs", 64, "--out", legacy)
     assert r.returncode == 0, r.stderr
     np.testing.assert_allclose(np.load(legacy), full, rtol=1e-6, equal_nan=True)
-    assert real_io.read_gains(out).convention == 1                          # sidecar read back
+    assert real_io.read_gains(out).convention == 2                          # sidecar read back
+    # --format 1: conj(g_v), for consumers set to conjugate_gains: true
+    f1 = tmp_path / "full_f1.npy"
+    assert run(TOOL, "--gains", d / "gains_v2.npz", "--num-inputs", 64, "--format", 1,
+               "--out", f1).returncode == 0
+    np.testing.assert_allclose(np.load(f1)[:, ANTS], np.conj(g_v), rtol=1e-6)
+    assert real_io.read_gains(f1).convention == 1
     r = run(TOOL, "--gains", d / "gains_v1.npy", "--gain-antennas", "0,4,32,36", "--num-inputs", 64,
             "--out", tmp_path / "x.npy")
     assert r.returncode == 1 and "--gains-format" in r.stderr

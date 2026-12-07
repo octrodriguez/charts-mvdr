@@ -3,13 +3,12 @@
 
 cal_pipeline_gpu (charts-utils) writes one column per calibrated antenna, (n_freq, n_cols):
 a .npz gain file (antennas and format version inside) or, before gains format 2, a bare
-.npy (--gain-antennas and --gains-format 1). The Kotekan loaders (chartsMvdr::load_gains_npy, used by
-chartsMVDRBeams and cudaDirectBeamTracker) expect one column per correlator input,
-(n_freq, n_inputs); a file with fewer columns is only accepted with an explicit antenna
-subset, and chartsMVDRBeams passes none (a 4-column file is mapped onto a fixed antenna
-set of an earlier configuration). This tool writes the agreed full-width layout: column
-j of the solution at logical input --gain-antennas[j], NaN at every other input, so the
-consumers drop the inputs without a solution.
+.npy (--gain-antennas and --gains-format 1). The Kotekan loader (chartsMvdr::load_gains_npy,
+used by chartsMVDRBeams and cudaDirectBeamTracker) reads one column per correlator input,
+(n_freq, n_inputs), or a narrower file only with an explicit antenna subset. This tool
+writes the agreed full-width layout: column j of the solution at logical input
+--gain-antennas[j], NaN at every other input, so the consumers drop the inputs without a
+solution.
 
 With --interp-gains the channels without a solution (usually the RFI channels flagged in
 the calibration) are filled as in 17_real_nulling.py (charts_mvdr.tracking.
@@ -19,10 +18,11 @@ stay NaN and the consumers drop every antenna in them.
 
 The width is --num-inputs, or array.n_antennas of a run metadata file (--run-metadata),
 i.e. the number of signal inputs of the correlator: one column per input, whatever the
-number of antennas or polarizations behind them. The Kotekan loaders conjugate what they
-read to obtain the voltage-domain gains, so the output always holds the conjugate of the
-voltage gains (gains format version 1 of charts_mvdr.real_io), whatever the version of the
-input: a format-2 gain file is conjugated here. The sidecar records format_version 1.
+number of antennas or polarizations behind them. --format sets the convention of the
+output, whatever the version of the input: 2 (default) holds the voltage gains g_v
+(v_obs = g_v v), what the Kotekan loaders read with their default conjugate_gains: false;
+1 holds conj(g_v), for consumers configured with conjugate_gains: true. The sidecar
+records format_version.
 
 Writes OUT (complex64) and OUT with suffix .json: the sidecar of the gains format, with
 the keys of the source sidecar when one exists next to --gains, plus notes on the
@@ -55,6 +55,8 @@ def parse_args(argv=None):
     ap.add_argument("--interp-gains", action="store_true",
                     help="Fill channels without a solution (see tracking.interpolate_gains).")
     ap.add_argument("--gain-edge", default="linear", choices=list(tracking.EDGE_MODES))
+    ap.add_argument("--format", type=int, choices=real_io.CONVENTIONS, default=2,
+                    help="Convention of the output: 2 voltage gains (default), 1 conj(g_v).")
     ap.add_argument("--out", required=True, type=Path)
     return ap.parse_args(argv)
 
@@ -91,6 +93,9 @@ def main(argv=None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    # full is in the internal convention (version 1); version 2 is its conjugate
+    if args.format != real_io.INTERNAL_CONVENTION:
+        full = np.conj(full)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.save(args.out, full.astype(np.complex64))
 
@@ -100,10 +105,11 @@ def main(argv=None) -> int:
         doc = json.loads(src_sidecar.read_text())
         meta = {k: doc.get(k) for k in tracking.SIDECAR_KEYS if k in doc}
     meta["antennas"] = cols
-    meta["format_version"] = real_io.INTERNAL_CONVENTION
+    meta["format_version"] = args.format
     note = (f"expanded by tools/kotekan_gains.py from {args.gains.name} "
             f"(gains format {version}, {g.shape[1]} columns) to {n_inputs} inputs, NaN outside "
-            f"{cols}; holds the conjugate of the voltage gains, as the Kotekan loaders expect; "
+            f"{cols}; gains format {args.format} ("
+            f"{'voltage gains' if args.format == 2 else 'conjugate of the voltage gains'}); "
             f"{int(solved.sum())} of {g.shape[0]} channels solved in all antennas")
     if file_interp.any():
         note += f"; {int(file_interp.any(axis=1).sum())} channels interpolated by the calibration"

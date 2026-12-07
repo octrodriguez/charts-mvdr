@@ -12,8 +12,13 @@
 #   sbatch --export=ALL,KOTEKAN_SRC=$SCRATCH/kotekan-wt/feat-mvdr-stage,\
 #   WINDOW_DIR=$SCRATCH/data/sim_test/clean_v2/charts_sim_64ant,BEAMS="0.4677 0.4801",LABEL=clean_v2 \
 #          jobs/mvdr_kotekan.sh
-# Optional: H (40), GUARD (1), UPDATE_EVERY (1), LOADING (10), LOADING_REF (noise), GAINS (.npy),
-# ANTENNA_ORDER (descending: correlator element e holds logical antenna N-1-e of the gains file).
+# Optional: H (40), GUARD (1), UPDATE_EVERY (1), LOADING (10), LOADING_REF (noise|min|trace|
+# absolute), GAINS (.npy), ANTENNA_ORDER (descending: correlator element e holds logical antenna
+# N-1-e of the gains file), and for GAINS: CONJUGATE_GAINS (true for a format-1 file such as
+# tools/apply_test_gains.py output; default: the stage default, false), GAIN_ANTENNAS (logical
+# antenna of each column of a narrower file, e.g. 0,1,32,33) and INTERPOLATE_GAINS (true).
+# These three are written to the Kotekan config only when set (they need the stage options of
+# kotekan fix/charts-mvdr-robustness) and are passed to the reference with the same values.
 set -euo pipefail
 SRC="${KOTEKAN_SRC:?set KOTEKAN_SRC to the Kotekan worktree with a built binary}"
 WIN_DIR="${WINDOW_DIR:?set WINDOW_DIR to the directory with <window>_%07d.bin frames}"
@@ -28,6 +33,9 @@ LOADING="${LOADING:-10}"
 LOADING_REF="${LOADING_REF:-noise}"
 GAINS="${GAINS:-}"
 ANTENNA_ORDER="${ANTENNA_ORDER:-descending}"
+CONJUGATE_GAINS="${CONJUGATE_GAINS:-}"
+GAIN_ANTENNAS="${GAIN_ANTENNAS:-}"
+INTERPOLATE_GAINS="${INTERPOLATE_GAINS:-}"
 LABEL="${LABEL:-$WINDOW}"
 OUT="$SCRATCH/data/kotekan_mvdr/${LABEL}_${SLURM_JOB_ID}"
 MVDR="$SCRATCH/charts-mvdr"
@@ -41,14 +49,18 @@ git -C "$SRC" rev-parse --short HEAD > "$OUT/kotekan_commit.txt"
 git -C "$MVDR" rev-parse --short HEAD > "$OUT/charts_mvdr_commit.txt"
 N_FRAMES=$(ls "$WIN_DIR"/"${WINDOW}"_[0-9][0-9][0-9][0-9][0-9][0-9][0-9].bin | wc -l)
 echo "Window $WINDOW: $N_FRAMES frames, beams $BEAMS, H=$H g=$GUARD U=$UPDATE_EVERY -> $OUT"
+echo "Loading $LOADING x $LOADING_REF; gains ${GAINS:-none} conjugate=${CONJUGATE_GAINS:-default}" \
+     "antennas=${GAIN_ANTENNAS:-all} interpolate=${INTERPOLATE_GAINS:-false}"
 
 # 1) Kotekan config: positions and channel frequencies from the window metadata
 python - "$SRC" "$WIN_DIR" "$WINDOW" "$OUT" "$N_FRAMES" "$NUM_ANT" "$NUM_FREQ" "$BEAMS" \
-    "$H" "$GUARD" "$UPDATE_EVERY" "$LOADING" "$LOADING_REF" "$GAINS" "$ANTENNA_ORDER" << 'PY'
+    "$H" "$GUARD" "$UPDATE_EVERY" "$LOADING" "$LOADING_REF" "$GAINS" "$ANTENNA_ORDER" \
+    "$CONJUGATE_GAINS" "$GAIN_ANTENNAS" "$INTERPOLATE_GAINS" << 'PY'
 import sys
 from pathlib import Path
 import numpy as np
-src, win_dir, window, out, n, n_ant, n_freq, beams, h, g, u, loading, lref, gains, order = sys.argv[1:]
+(src, win_dir, window, out, n, n_ant, n_freq, beams, h, g, u, loading, lref, gains, order,
+ conj, gain_ants, interp) = sys.argv[1:]
 sys.path.insert(0, str(Path(src) / "test_charts"))
 from sim.mvdr import create_mvdr_yaml
 from charts_mvdr.data_io import load_window_dir_meta
@@ -66,6 +78,9 @@ create_mvdr_yaml(
     num_elements=int(n_ant), num_local_freq=int(n_freq), cov_half_window=int(h),
     cov_guard=int(g), update_every=int(u), loading=float(loading), loading_ref=lref,
     gains_file=Path(gains) if gains else None, antenna_order=order,
+    **({"conjugate_gains": conj == "true"} if conj else {}),
+    **({"gains_antennas": [int(a) for a in gain_ants.split(",")]} if gain_ants else {}),
+    **({"interpolate_gains": True} if interp == "true" else {}),
 )
 print("config:", Path(out) / "mvdr.yaml", f"f0 {f[0]} MHz, df {df} MHz")
 PY
@@ -82,6 +97,9 @@ grep -n "WNG above\|not positive definite\|Flushed" "$OUT/kotekan.log" | head -n
 # 3) Compare with the NumPy reference on the same correlation frames
 GAINS_ARG=()
 [ -n "$GAINS" ] && GAINS_ARG=(--gains "$GAINS")
+[ "$CONJUGATE_GAINS" = "true" ] && GAINS_ARG+=(--conjugate-gains)
+[ -n "$GAIN_ANTENNAS" ] && GAINS_ARG+=(--gain-antennas "$GAIN_ANTENNAS")
+[ "$INTERPOLATE_GAINS" = "true" ] && GAINS_ARG+=(--interpolate-gains)
 python "$MVDR/scripts/13_compare_kotekan_mvdr.py" --run-dir "$OUT" --window-dir "$WIN_DIR" \
     --beams $BEAMS --num-freq "$NUM_FREQ" --num-ant "$NUM_ANT" --half-window "$H" \
     --guard "$GUARD" --update-every "$UPDATE_EVERY" --loading "$LOADING" \

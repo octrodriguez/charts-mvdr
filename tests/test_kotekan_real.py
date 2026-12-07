@@ -5,7 +5,7 @@ correlator (S = sum conj(v) v, lower block triangle, metadata header), two frequ
 blocks, four signal inputs with complex gains, a look source and an interferer. The
 Kotekan stage is stood in by its NumPy reference (stage_reference.run_stage, which
 mirrors chartsMVDRBeams) fed exactly as the stage is: raw frames, simulator sign,
-gains conjugated on load. 17_real_nulling.py runs on the charts-utils view of the same
+gains read per the conjugate_gains that prepare wrote (from the gains format). 17_real_nulling.py runs on the charts-utils view of the same
 frames (logical order, V = S, file gains). compare must find them equal.
 """
 
@@ -148,11 +148,18 @@ def test_kotekan_gains_tool(site, tmp_path):
     sol = np.load(d / "gains_sol.npy")
     assert full.shape == (N_BLK * NF, N_EL) and full.dtype == np.complex64
     ok = np.isfinite(sol).all(axis=1)
-    np.testing.assert_array_equal(full[ok][:, ANTS], sol[ok])
+    np.testing.assert_array_equal(full[ok][:, ANTS], np.conj(sol[ok]))   # format 1 -> 2
     assert np.isfinite(full[:, ANTS]).all()               # flagged channels interpolated
     assert np.isnan(np.delete(full, ANTS, axis=1)).all()
     side = json.loads(out.with_suffix(".json").read_text())
     assert side["antennas"] == ANTS and "2 channels interpolated" in side["notes"]
+    assert side["format_version"] == 2
+    # --format 1 keeps the stored convention of a format-1 solution
+    assert run(TOOL, "--gains", d / "gains_sol.npy", "--gain-antennas", "0,4,32,36",
+               "--gains-format", "1", "--num-inputs", N_EL, "--format", 1,
+               "--out", tmp_path / "f1.npy").returncode == 0
+    np.testing.assert_array_equal(np.load(tmp_path / "f1.npy")[ok][:, ANTS], sol[ok])
+    assert json.loads((tmp_path / "f1.json").read_text())["format_version"] == 1
     # without interpolation the flagged channels stay NaN; width mismatch is refused
     res = run(TOOL, "--gains", d / "gains_sol.npy", "--gain-antennas", "0,4,32,36", "--gains-format", "1",
               "--num-inputs", N_EL, "--out", tmp_path / "raw.npy")
@@ -162,16 +169,17 @@ def test_kotekan_gains_tool(site, tmp_path):
     assert res.returncode == 1
 
 
-def prepare(site, tmp_path, first=0, count=T, extra=()):
+def prepare(site, tmp_path, first=0, count=T, extra=(), fmt=2, loading_ref="noise"):
     d, run_dir, _ = site
     full = tmp_path / "full.npy"
     assert run(TOOL, "--gains", d / "gains_sol.npy", "--gain-antennas", "0,4,32,36", "--gains-format", "1",
-               "--num-inputs", N_EL, "--interp-gains", "--out", full).returncode == 0
+               "--num-inputs", N_EL, "--interp-gains", "--format", fmt,
+               "--out", full).returncode == 0
     out = tmp_path / "prep"
     res = run(S18, "prepare", "--input", run_dir, "--first", first, "--count", count,
               "--gains", full, "--positions", d / "positions.npy",
               "--beams", f"{LOOK[0]},{LOOK[1]}", "0.2,0.1", "--half-window", 8, "--guard", 1,
-              "--loading", 0.1, "--loading-ref", "noise",
+              "--loading", 0.1, "--loading-ref", loading_ref,
               "--freq-start-mhz", F0, "--delta-freq-mhz", DF, *extra, "--out", out)
     return res, out, full
 
@@ -202,7 +210,9 @@ def test_prepare_window_and_config(site, tmp_path):
             e = int(np.flatnonzero(e2a == a)[0])
             assert (st["positions_x_m"][e], st["positions_y_m"][e]) == POS[a]
         assert y["main_pool"]["kotekan_metadata_pool"] == "chartsMetadata"
+        assert st["conjugate_gains"] is False                 # format-2 file
         assert y["mvdr_power_dump"]["exit_after_n_files"] == 30
+    assert man["gains_format"] == 2 and man["conjugate_gains"] is False
 
 
 def test_prepare_refuses_narrow_gains_and_missing_frames(site, tmp_path):
@@ -234,7 +244,9 @@ def stand_in_stage(out):
                       for p in files])
         k0 = info["first_channel"]
         f_hz = (info["freq_start_mhz"] + man["delta_freq_mhz"] * np.arange(man["num_local_freq"])) * 1e6
-        g_v = np.conj(gains_file[k0:k0 + man["num_local_freq"]])     # load_gains_npy
+        g_v = gains_file[k0:k0 + man["num_local_freq"]]              # load_gains_npy
+        if man["conjugate_gains"]:
+            g_v = np.conj(g_v)
         res = run_stage(R, f_hz, cfg, gains=g_v)
         mdir = out / f"block{b}" / "mvdr"
         for t in range(R.shape[0]):
@@ -259,7 +271,7 @@ def charts_utils_cube(out, freqs, path):
              ants=np.array(ANTS))
 
 
-def run_17(site, out, sign, tag, look=LOOK):
+def run_17(site, out, sign, tag, look=LOOK, loading_ref="median"):
     d, _, freqs = site
     cube = out / "vis_window.npz"
     if not cube.exists():
@@ -267,14 +279,17 @@ def run_17(site, out, sign, tag, look=LOOK):
     res = run(S17, "--vis", cube, "--gains", d / "gains_sol.npy", "--gain-antennas", "0,4,32,36", "--gains-format", "1",
               "--interp-gains", "--positions", d / "positions.npy", "--look", f"{look[0]},{look[1]}",
               "--sign", sign, "--clean", f"{F0}-{F0 + 4}", "--half-window", 8, "--guard", 1,
-              "--loading", 0.1, "--loading-ref", "median", "--out", out / tag)
+              "--loading", 0.1, "--loading-ref", loading_ref, "--out", out / tag)
     assert res.returncode == 0, res.stderr
     return res, out / tag
 
 
-def test_compare_end_to_end(site, tmp_path):
-    res, out, _ = prepare(site, tmp_path)
+@pytest.mark.parametrize("fmt", [2, 1])
+def test_compare_end_to_end(site, tmp_path, fmt):
+    res, out, _ = prepare(site, tmp_path, fmt=fmt)
     assert res.returncode == 0, res.stderr
+    man = json.loads((out / "manifest.json").read_text())
+    assert man["conjugate_gains"] is (fmt == 1)
     stand_in_stage(out)
     r17, nul = run_17(site, out, "auto", "nulling")
     assert "-> -1" in r17.stdout                      # charts-utils cube: conjugated steering
@@ -300,3 +315,16 @@ def test_compare_detects_wrong_convention_and_inputs(site, tmp_path):
     assert res.returncode == 1 and "is not beam 0" in res.stderr
     res = run(S18, "compare", "--prepared", out, "--nulling", nul, "--beam", 1)
     assert res.returncode == 0 and "KOTEKAN REAL MATCH" in res.stdout
+
+
+def test_compare_loading_ref_min(site, tmp_path):
+    """loading_ref min in the stage corresponds to 17 --loading-ref min."""
+    res, out, _ = prepare(site, tmp_path, loading_ref="min")
+    assert res.returncode == 0, res.stderr
+    stand_in_stage(out)
+    _, nul = run_17(site, out, "-1", "nulling_min", loading_ref="min")
+    res = run(S18, "compare", "--prepared", out, "--nulling", nul, "--beam", 0)
+    assert res.returncode == 0 and "KOTEKAN REAL MATCH" in res.stdout, res.stdout + res.stderr
+    _, nul = run_17(site, out, "-1", "nulling_median")
+    res = run(S18, "compare", "--prepared", out, "--nulling", nul, "--beam", 0)
+    assert res.returncode == 1 and "loading_ref" in res.stderr
