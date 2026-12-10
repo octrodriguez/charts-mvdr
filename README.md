@@ -141,6 +141,7 @@ jobs/
   analyze_window.sh             # Slurm: 05 and 06 on a correlated window (runs from a text file)
   mvdr_kotekan.sh               # Slurm: correlator + chartsMVDRBeams on a window, comparison with 13
   tracker_gains_poc.sh          # Slurm: calibration test of cudaDirectBeamTracker with known gains
+  kotekan_test_charts.sh        # Slurm: build and run Kotekan's test_charts suites (+ cal-solver workflow test)
 tests/                          # pytest suite (no external data needed)
 tools/
   export_md.py                  # export tracked source files as one Markdown bundle
@@ -307,6 +308,12 @@ python scripts/15_stage_waterfall.py --rfi <run_rfi>/stage_output.npz --clean <r
 # Build Kotekan and correlate a window (GPU, from trig-login01)
 sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree> jobs/build_kotekan.sh
 sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,WINDOW_DIR=<window_dir> jobs/correlate_kotekan.sh
+
+# Kotekan's test_charts suites (GPU; own build directory build-tests, Debug: asserts on) and,
+# once build_kotekan.sh has built the binary, the calibration-solver workflow test
+sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree> jobs/kotekan_test_charts.sh
+sbatch --dependency=afterok:<build_job> --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,CAL_SOLVER=true \
+    jobs/kotekan_test_charts.sh
 
 # MVDR and saturation analysis of the correlated window (CPU; run list in a text file)
 sbatch --export=ALL,WINDOW_DIR=<window_dir>,CORR_DIR=<dump_dir>,OUT_DIR=<out_dir>,LOOK="L M",RUNS_FILE=<runs.txt> \
