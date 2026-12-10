@@ -7,9 +7,9 @@ Writes, under OUT_ROOT:
            (random per channel and antenna), plus the metadata
   gains_test.npy / .json  the gains in the charts-utils format (complex64, (n_rows, n_ant),
            rows = channels from 300 MHz): g = A conj(q) for the window channels and 1
-           elsewhere; sidecar as in the gains format spec. charts-utils reads Kotekan
-           frames as x = conj(v), so a calibration of the gained window would give
-           x_obs = conj(q) x; consumers conjugate the file back to the voltage gain.
+           elsewhere; sidecar as in the gains format spec. The file is format 1 (it holds
+           conj(g_v), as charts-utils solved before format 2): read it with
+           conjugate_gains: true in Kotekan or conjugate=True in stage_reference.load_gains.
 
 Quarter-turn phases keep the 4-bit samples exact, except a component of -8 that would
 become +8, which is saturated to +7 (counted and reported; it limits how exactly a
@@ -131,7 +131,8 @@ def main(argv=None):
         "ref_ant": None, "antennas": list(range(na)), "positions_file": None,
         "fengine_gains": None, "window": str(args.window_dir), "frames": len(frames),
         "amplitude": args.amplitude, "seed": args.seed, "antenna_order": args.antenna_order,
-        "first_channel": args.first_channel, "saturated_components": n_sat,
+        "first_channel": args.first_channel, "format_version": 1,
+        "saturated_components": n_sat,
         "saturated_fraction": n_sat / (2.0 * n_bytes * len(frames)),
     }
     gfile.with_suffix(".json").write_text(json.dumps(side, indent=1))

@@ -25,8 +25,11 @@ boundary, so both generations of files can be used and mixed:
 * `add_gains_arguments` / `gains_from_args`: the command-line options shared by the
   scripts and the selection of the gain columns of a list of antennas.
 
-Gains files for the Kotekan loaders (chartsMvdr::load_gains_npy conjugates on load) are
-version-1 arrays; tools/kotekan_gains.py writes them with `format_version` 1 in the sidecar.
+Gains files for the Kotekan loaders (chartsMvdr::load_gains_npy) hold the voltage gains
+(version 2) for their default conjugate_gains: false, and conj(g_v) (version 1) only for
+consumers set to conjugate_gains: true. tools/kotekan_gains.py writes either (--format,
+default 2) and records `format_version` in the sidecar, so `read_gains` needs no format for
+them.
 """
 from __future__ import annotations
 
@@ -119,9 +122,9 @@ def read_gains(path, fmt=None, key: str = "gains") -> GainsFile:
     if conv is None:
         raise ValueError(
             f"{path}: a bare .npy carries no gains format version. Pass --gains-format 1 for "
-            "arrays solved with charts-utils before format 2 (and for Kotekan gains files), "
-            "--gains-format 2 for arrays written by charts-utils with format 2 "
-            "(voltage gains), or use the .npz gain file.")
+            "conj(g_v) (arrays solved with charts-utils before format 2), --gains-format 2 "
+            "for voltage gains g_v (charts-utils format 2, and Kotekan gains files for "
+            "conjugate_gains: false), or use the .npz gain file.")
     if not np.iscomplexobj(g) or g.ndim != 2:
         raise ValueError(f"{path}: expected a complex (n_freq, n_ant) array, got {g.dtype} {g.shape}")
     if antennas is not None and len(antennas) != g.shape[1]:
@@ -140,8 +143,8 @@ def add_gains_arguments(ap, required: bool = True, antennas_required: bool = Fal
                     help="Logical antennas, e.g. 0,4,32,36: the columns of a .npy, or the "
                          "antennas to take from a .npz (default: all those in the file).")
     ap.add_argument("--gains-format", type=int, choices=CONVENTIONS, default=None,
-                    help="Gains format version of a bare .npy without sidecar: 1 (before "
-                         "charts-utils format 2; Kotekan gains files) or 2 (voltage gains).")
+                    help="Gains format version of a bare .npy without sidecar: 1 (conj(g_v), "
+                         "charts-utils before format 2) or 2 (voltage gains g_v).")
     ap.add_argument("--gains-key", default="gains", choices=("gains", "gains_solved"),
                     help=".npz only: the cleaned, interpolated gains (default) or the raw solution.")
     return ap

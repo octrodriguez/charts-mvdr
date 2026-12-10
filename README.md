@@ -331,11 +331,15 @@ Rk = read_astron_correlation(corr_path, num_freq=336, num_ant=64)  # same conven
 
 ## Data formats
 
-**Baseband frames** (`<window>_%07d.bin`): one `uint32` prefix followed by
-`samples × freq × antennas` bytes, each byte a 4-bit complex sample (real in the
-low nibble, imaginary in the high nibble, two's complement). The F-engine
-produces values in [-7, +7]. Companion files: `<window>_meta.h5` (frequencies,
-antenna positions) and `<window>_events.json` (injected events).
+**Baseband frames** (`<window>_%07d.bin`, simulated windows): one `uint32` prefix
+followed by `samples × freq × antennas` bytes, each byte a 4-bit complex sample of the
+voltage `v` (real in the low nibble, imaginary in the high nibble, two's complement),
+values in [-7, +7]. The F-engine packs its own sample with the real part in the high
+nibble, and that sample is `conj(v)`. Kotekan's correlator reads every byte real-high, so
+it sees `i conj(v)` in a simulated window and `conj(v)` in F-engine data: the same sky
+gives the same products and beam directions, up to a common phase. Companion files:
+`<window>_meta.h5` (frequencies, antenna positions) and `<window>_events.json`
+(injected events).
 
 **Correlation dumps** (Kotekan `cudaCorrelatorAstron` → `rawFileWrite`,
 `corr_%07d.bin`): `uint32` metadata size, metadata, then `int32` (re, im) pairs
@@ -369,10 +373,14 @@ excluded via `.gitignore`.
   17); code that works on Kotekan correlations uses the voltage-domain gain
   (`stage_reference.load_gains` and the Kotekan loader `chartsMvdr::load_gains_npy` read it
   from a version-2 file as stored, and conjugate a version-1 file with `conjugate=True` /
-  `conjugate_gains: true`). Verified on the 2026-10-27 Sun transit: the tracker beam is
-  coherent only with measured ENU positions and `conj(g)` of a version-1 file. The tracker
-  now decodes the voltages in the RFSoC nibble order (Kotekan `3ba8b81e1`), the conjugate
-  of the correlator's; its gain convention there is not verified.
+  `conjugate_gains: true`). On the 2026-10-27 Sun transit a beam `w^H V w` on a
+  version-1 cube, i.e. the power of `sum_e w_e conj(x'_e)` with `x'` the sample the
+  correlator decodes, was coherent only with measured ENU positions and `conj(g)` of a
+  version-1 file: that checks a tracker that decodes the real part from the low nibble
+  (`i conj(x')`). Since Kotekan `3ba8b81e1` the tracker decodes real-high by default, i.e.
+  `x'` itself, which mirrors its beam and doubles the phases of format-2 gains (sign
+  confirmed on real Sun transits, 2026-12-09/10; kotekan#66); kotekan#71 restores the
+  real-low decode.
 - Two generations of charts-utils products (`charts_mvdr/real_io.py`). Version 1 (up to
   `4ab71ed`): the two items above. Version 2 (gains `format_version` 2, `cf567b1`): the
   readers conjugate the stored product, `V_ab = v_a conj(v_b)` with the simulator sign,

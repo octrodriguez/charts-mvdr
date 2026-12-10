@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pytest
+
+from charts_mvdr import real_io
 
 ROOT = Path(__file__).resolve().parents[1]
 NA, NF, NS = 8, 3, 64
@@ -69,6 +70,10 @@ def test_gains_roundtrip_and_conventions(tmp_path):
     np.testing.assert_allclose(np.abs(g[:NF]), 2.0, rtol=1e-6)
     np.testing.assert_array_equal(g[NF:], 1.0)
     side = json.loads((t / "gains_test.json").read_text())
+    assert side["format_version"] == 1                              # conj(g_v): conjugate_gains true
+    gf = real_io.read_gains(t / "gains_test.npy")                   # version from the sidecar
+    assert gf.convention == 1
+    np.testing.assert_array_equal(gf.gains, g.astype(np.complex128))
     # gained data = q * clean except saturated components
     v0, v1 = _volts(t / "clean" / "win_0000000.bin"), _volts(t / "gained" / "win_0000000.bin")
     q_elem = np.conj(g[:NF] / 2.0)[:, NA - 1 - np.arange(NA)]      # file holds A conj(q)
