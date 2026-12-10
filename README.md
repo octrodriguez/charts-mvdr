@@ -110,6 +110,7 @@ charts_mvdr/                    # importable package (pip install -e .)
   real_io.py                    # cubes and gains files of both charts-utils generations, converted on load; shared --gains options
   cadence.py                    # stale MVDR weights: excess output power versus weight age, per band
   stage_reference.py            # NumPy reference of the Kotekan MVDR stage (blind local covariance window, gains)
+  klt_reference.py              # NumPy reference of the Kotekan KLT slow path (protected subspace, hard nulls) and the tracker's KLT weights
   sim_cpu.py                    # CPU tier: analytic covariance, voltage simulation
 scripts/
   00_check_assumptions.py       # runs all checks on a frame, summary per check
