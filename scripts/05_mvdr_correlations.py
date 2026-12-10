@@ -254,7 +254,6 @@ def main() -> None:
 
         # Figure: DFT and Capon images with look and interferer directions
         fig, axes = plt.subplots(1, 2, figsize=(11, 4.6))
-        n = args.grid
         for ax, kind in zip(axes, ("dft", "capon")):
             full = np.full(mask.shape, np.nan)
             full[mask] = 10 * np.log10(np.maximum(image(R[ch], f, x, y, gl, gm, kind), 1e-12))

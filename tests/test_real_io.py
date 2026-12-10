@@ -39,7 +39,6 @@ def run(script, *args):
 @pytest.fixture(scope="module")
 def data(tmp_path_factory):
     d = tmp_path_factory.mktemp("real_io")
-    rng = np.random.default_rng(7)
     x = np.array([XY[a][0] for a in ANTS])
     y = np.array([XY[a][1] for a in ANTS])
     look = np.stack([np.linspace(-0.45, 0.45, T), 0.31 + 0.03 * np.cos(np.linspace(0, np.pi, T))], axis=1)

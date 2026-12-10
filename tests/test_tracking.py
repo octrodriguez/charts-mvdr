@@ -155,7 +155,6 @@ def test_loading_ref_min_restores_nulling():
     """With N = 4 and two strong interferers the median eigenvalue is not noise:
     loading relative to it collapses MVDR to DFT, loading relative to the minimum does not."""
     freqs, gains, look, _ = setup()
-    rng = np.random.default_rng(7)
     vis = synthetic(freqs, rfi_chans={4, 5}, look_lm=look, gains=gains, p_rfi=1000.0)
     extra = synthetic(freqs, rfi_chans={4, 5}, look_lm=look, gains=gains, seed=9, p_src=0.0,
                       p_rfi=1000.0, rfi_lm=(-0.6, 0.0)) - synthetic(freqs, rfi_chans=set(), look_lm=look,

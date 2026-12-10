@@ -313,8 +313,8 @@ def main(argv=None) -> None:
     freq = frequency_axis(args.n_freq, args.freq_start)
     print(f"Frequency axis: {freq[0]:.4f} to {freq[-1]:.4f} MHz "
           f"({len(freq)} channels, {CHANNEL_WIDTH_MHZ} MHz each)")
-    print(f"NOTE: only HALF the CHARTS band is present. If this file is the "
-          f"upper half, pass --freq-start 400.8.")
+    print("NOTE: only HALF the CHARTS band is present. If this file is the "
+          "upper half, pass --freq-start 400.8.")
 
     os.makedirs(args.output, exist_ok=True)
 
