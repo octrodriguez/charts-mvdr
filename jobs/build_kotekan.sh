@@ -29,7 +29,7 @@ make -j"$SLURM_CPUS_PER_TASK" kotekan
 find "$SRC/build" -type f \( -name "*.so*" -o -perm -u+x \) | while read -r f; do
     rp=$(patchelf --print-rpath "$f" 2>/dev/null) || continue
     [ -z "$rp" ] && continue
-    new=$(echo "$rp" | tr ':' '\n' | grep -v -E '^(/usr/lib64|/lib64|)$' | paste -sd:)
+    new=$(echo "$rp" | tr ':' '\n' | { grep -v -E '^(/usr/lib64|/lib64|)$' || true; } | paste -sd:)
     if [ "$new" != "$rp" ]; then
         patchelf --set-rpath "$new" "$f" && echo "RPATH fixed: $f"
     fi

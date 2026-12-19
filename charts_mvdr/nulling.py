@@ -179,7 +179,7 @@ def mvdr_filter(F, loading=0.1, loading_ref="median"):
     if loading_ref not in LOADING_REFS:
         raise ValueError(f"loading_ref must be one of {LOADING_REFS}")
     ev, U = np.linalg.eigh(F)
-    ref = np.median(ev, axis=-1) if loading_ref == "median" else ev[..., 0]
+    ref = np.median(ev, axis=-1) if loading_ref == "median" else np.maximum(ev[..., 0], 0.0)
     inv = 1.0 / np.clip(ev + loading * ref[..., None], 1e-300, None)
     return (U * inv[..., None, :]) @ np.conj(np.swapaxes(U, -1, -2))
 

@@ -61,6 +61,19 @@ def test_batched_mvdr_matches_reference():
     assert np.allclose(np.einsum("ci,ci->c", w.conj(), a), 1.0)
 
 
+def test_batched_mvdr_clips_negative_min_eigenvalue():
+    """batched_mvdr(..., loading_ref='min') must clip ev[0] at 0, matching beamforming.mvdr_weights."""
+    rng = np.random.default_rng(7)
+    U, _ = np.linalg.qr(rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4)))
+    ev = np.array([-1e-3, 0.2, 1.5, 4.0])
+    F = (U * ev[None, :]) @ U.conj().T
+    a = np.exp(1j * rng.uniform(0, 2 * np.pi, 4))
+    w = tracking.batched_mvdr(F[None], a[None], loading=50.0, loading_ref="min")[0]
+    ref = mvdr_weights(F, a[None], loading=50.0, loading_ref="min")[0]
+    np.testing.assert_allclose(w, ref, rtol=1e-12, atol=1e-12)
+    assert np.vdot(w, a) == pytest.approx(1.0, rel=1e-12)
+
+
 def test_tracking_nulls_rfi_and_keeps_look_source():
     freqs, gains, look, _ = setup()
     vis = synthetic(freqs, rfi_chans={4, 5}, look_lm=look, gains=gains)

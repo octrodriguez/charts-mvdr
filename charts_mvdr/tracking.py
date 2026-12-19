@@ -123,7 +123,7 @@ def batched_mvdr(F, a, loading: float, loading_ref: str = "median"):
         raise ValueError(f"loading_ref must be one of {LOADING_REFS}, got {loading_ref!r}")
     n = F.shape[-1]
     ev = np.linalg.eigvalsh(F)
-    ref = np.median(ev, axis=-1) if loading_ref == "median" else ev[..., 0]
+    ref = np.median(ev, axis=-1) if loading_ref == "median" else np.maximum(ev[..., 0], 0.0)
     delta = loading * ref
     Rl = F + delta[:, None, None] * np.eye(n)[None]
     X = np.linalg.solve(Rl, a[..., None])[..., 0]

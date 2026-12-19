@@ -97,6 +97,20 @@ def test_mvdr_filter_reproduces_mvdr_beam_power():
     assert p_vis == pytest.approx(p_mvdr, rel=1e-10)
 
 
+def test_mvdr_filter_clips_negative_min_eigenvalue():
+    """Numerical rounding can leave the smallest eigenvalue of a singular covariance slightly
+    negative; loading_ref='min' must clip it at 0 (not apply negative loading)."""
+    # Eigenvalues: -1e-3 (representing numerical negativity), 0.1, 1.0, 2.0
+    ev = np.array([-1e-3, 0.1, 1.0, 2.0])
+    F = np.diag(ev).astype(complex)
+    Q = nulling.mvdr_filter(F, loading=50.0, loading_ref="min")
+    # With clipped ref = 0, delta = 0 so eigenvalue 0.1 stays 0.1 (1/0.1 = 10.0),
+    # whereas unclipped delta = -0.05 would turn 0.1 into 0.05 (1/0.05 = 20.0).
+    assert np.real(Q[1, 1]) == pytest.approx(10.0, rel=1e-12)
+    assert np.real(Q[2, 2]) == pytest.approx(1.0, rel=1e-12)
+    assert np.real(Q[3, 3]) == pytest.approx(0.5, rel=1e-12)
+
+
 def test_fringe_correlation_and_local_mean():
     rng = np.random.default_rng(2)
     D = rng.standard_normal((50, 4, 4)) + 1j * rng.standard_normal((50, 4, 4))

@@ -79,6 +79,12 @@ def main() -> None:
         if "__pycache__" in rel or not matches(rel, args.include) or matches(rel, args.exclude):
             continue
         path = repo / rel
+        if path.is_dir():
+            skipped.append((rel, "submodule/dir"))
+            continue
+        if not path.is_file():
+            skipped.append((rel, "not a file"))
+            continue
         if path.suffix.lower() in BINARY_EXT:
             skipped.append((rel, "binary"))
             continue

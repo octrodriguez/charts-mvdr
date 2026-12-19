@@ -111,3 +111,51 @@ def test_poc_job_passes_the_window_samples():
     assert 'SAMPLES="${SAMPLES:-1536}"' in job
     assert '--samples "$SAMPLES"' in job
     assert "samples_per_data_set=int(samples)" in job
+    assert 'GAIN_WEIGHT_MODE="${GAIN_WEIGHT_MODE:-inverse}"' in job
+
+
+def test_poc_job_sets_gain_weight_mode_for_legacy_and_new_kotekan(tmp_path):
+    """Embedded config block emits gain_weight_mode='inverse' for cal.yaml (and not ref/nocal)
+    whether or not Kotekan's create_tracker_gains_yaml accepts gain_weight_mode."""
+    job = (ROOT / "jobs" / "tracker_gains_poc.sh").read_text()
+    snippet = job.split("<< 'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+    for has_kw in (False, True):
+        src = tmp_path / f"kotekan_{int(has_kw)}"
+        sim_dir = src / "test_charts" / "sim"
+        sim_dir.mkdir(parents=True)
+        (sim_dir / "__init__.py").write_text("")
+        if has_kw:
+            sig = "gains_file=None, gains_first_channel=None, conjugate_gains=None, gain_weight_mode=None, samples_per_data_set=15360"
+            extra = '    if gain_weight_mode is not None:\n        lines.append(f\'      gain_weight_mode: "{gain_weight_mode}"\')\n'
+        else:
+            sig = "gains_file=None, gains_first_channel=None, conjugate_gains=None, samples_per_data_set=15360"
+            extra = ""
+        (sim_dir / "tracker_gains.py").write_text(
+            "from pathlib import Path\n"
+            f"def create_tracker_gains_yaml(yaml_path, bdir, bname, odir, oname, n, beams, {sig}):\n"
+            "    lines = ['    - name: cudaDirectBeamTrackerCommand']\n"
+            "    if gains_file is not None:\n"
+            "        lines.append(f'      gains_file: \"{Path(gains_file).as_posix()}\"')\n"
+            "    if conjugate_gains is not None:\n"
+            "        lines.append(f'      conjugate_gains: {str(conjugate_gains).lower()}')\n"
+            + extra
+            + "    Path(yaml_path).write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\n"
+            "    return Path(yaml_path)\n",
+            encoding="utf-8",
+        )
+        out = tmp_path / f"out_{int(has_kw)}"
+        out.mkdir()
+        r = subprocess.run(
+            [sys.executable, "-c", snippet, str(src), str(out), "win", "20",
+             "0.1 0.2", "1536", "true", "inverse"],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        cal_txt = (out / "cal.yaml").read_text(encoding="utf-8")
+        ref_txt = (out / "ref.yaml").read_text(encoding="utf-8")
+        nocal_txt = (out / "nocal.yaml").read_text(encoding="utf-8")
+        assert '      gain_weight_mode: "inverse"' in cal_txt
+        assert cal_txt.count("gain_weight_mode:") == 1
+        assert "gain_weight_mode:" not in ref_txt
+        assert "gain_weight_mode:" not in nocal_txt
