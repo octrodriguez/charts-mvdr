@@ -13,7 +13,8 @@
 #   SUITES="test_phase1_gains_loader" sbatch --export=ALL,KOTEKAN_SRC=... jobs/kotekan_test_charts.sh
 #   sbatch --dependency=afterok:<build job> --export=ALL,KOTEKAN_SRC=...,CAL_SOLVER=true \
 #       jobs/kotekan_test_charts.sh
-# SUITES: space-separated test_charts targets (default below); "none" skips the suites. They are
+# SUITES: space-separated test_charts targets (default below, which needs kotekan#83 for
+# test_tracker_sign_convention); "none" skips the suites. They are
 # built in $KOTEKAN_SRC/build-tests with BUILD_TYPE (default Debug: -O2 with assert() active;
 # Release defines NDEBUG), so the kotekan binary in build/ is not touched, and they run from the
 # repository root (test_phase1_gains_loader reads charts/config/gains).
@@ -24,7 +25,7 @@
 set -euo pipefail
 SRC="${KOTEKAN_SRC:?set KOTEKAN_SRC to the Kotekan worktree to test}"
 BUILD_TYPE="${BUILD_TYPE:-Debug}"
-SUITES="${SUITES:-test_fast_slow_klt_suite test_phase1_gains_loader test_chained_mask_tracker_mvdr_suite test_beam_tracker_suite}"
+SUITES="${SUITES:-test_fast_slow_klt_suite test_phase1_gains_loader test_chained_mask_tracker_mvdr_suite test_beam_tracker_suite test_tracker_sign_convention test_stage7_traceability_suite}"
 CAL_SOLVER="${CAL_SOLVER:-false}"
 SUITE_TIMEOUT="${SUITE_TIMEOUT:-1800}"
 case "$CAL_SOLVER" in

@@ -8,7 +8,8 @@ import pytest
 
 JOB = Path(__file__).resolve().parents[1] / "jobs" / "kotekan_test_charts.sh"
 DEFAULT_SUITES = ("test_fast_slow_klt_suite", "test_phase1_gains_loader",
-                  "test_chained_mask_tracker_mvdr_suite", "test_beam_tracker_suite")
+                  "test_chained_mask_tracker_mvdr_suite", "test_beam_tracker_suite",
+                  "test_tracker_sign_convention", "test_stage7_traceability_suite")
 
 # make creates one executable per target in ./test_charts; each prints its working directory and
 # exits with 3 if it is listed in FAIL_TARGETS.
