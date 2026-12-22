@@ -32,7 +32,9 @@ the missing gains are interpolated (stage option interpolate_gains). A channel w
 loaded covariance is not positive definite keeps its previous weights.
 
 Every rule here is mirrored by the Kotekan stage; scripts compare the two with a
-floating-point tolerance, not an exact match.
+floating-point tolerance, not an exact match. One difference is known: builds of the
+stage before kotekan#94 can give weights, with loading_ref "min", in a channel whose covariance
+is singular (for example, an input with only zeros). Here that channel has none.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .beamforming import dft_weights, loading_delta, mvdr_weights, steering_vectors
+from .beamforming import dft_weights, mvdr_weights, steering_vectors
 from .data_io import numbered_files, read_rawfile_payload
 
 
@@ -233,14 +235,12 @@ def run_stage(S: np.ndarray, freqs_hz, cfg: StageConfig, gains=None) -> StageOut
                 if idx.size == 0:
                     continue
                 F = corrected(Ssum[c], c)[np.ix_(idx, idx)]
-                Fl = F + loading_delta(F, cfg.loading, cfg.loading_ref) * np.eye(idx.size)
-                try:
-                    np.linalg.cholesky(Fl)
-                except np.linalg.LinAlgError:
+                w = mvdr_weights(F, D[c], loading=cfg.loading, loading_ref=cfg.loading_ref)
+                if not np.isfinite(w).all():     # F + delta I is not positive definite
                     failed += 1                  # previous weights stay in force
                     continue
                 W_new[c] = 0
-                W_new[c][:, idx] = mvdr_weights(Fl, D[c], loading=0.0, loading_ref="absolute")
+                W_new[c][:, idx] = w
                 has_new[c] = True
                 updated += 1
             if failed:
@@ -252,12 +252,39 @@ def run_stage(S: np.ndarray, freqs_hz, cfg: StageConfig, gains=None) -> StageOut
                 out.wng.append(n_ant_good(good)[:, None] * np.sum(np.abs(W_new) ** 2, axis=-1))
         for c in range(n_chan):
             idx = np.flatnonzero(good[c])
+            if idx.size == 0:                    # no usable antenna: NaN, as the stage writes
+                continue
             R = corrected(S[t, c], c)[np.ix_(idx, idx)] / cfg.samples_per_frame
             power[0, t, c] = np.real(np.einsum("bi,ij,bj->b", W_dft[c].conj(), R, W_dft[c]))
             if W_mvdr is not None and has_w[c]:
                 w = W_mvdr[c][:, idx]
                 power[1, t, c] = np.real(np.einsum("bi,ij,bj->b", w.conj(), R, w))
     return out
+
+
+def stack_updates(outs: list, n_ant: int, dtype=np.complex128):
+    """Join the updates of consecutive channel chunks (StageOutput) as the stage writes them.
+
+    The stage writes every channel when at least one was updated, and a channel without new
+    weights keeps the last ones (0 before the first). A chunk without a usable antenna in any
+    channel does not decide when there is an update. Returns update_frames (list), weights
+    (n_update, n_chan, n_beam, n_ant) and wng (n_update, n_chan, n_beam).
+
+    Limit: with update_every > 1, a chunk whose first attempt fails tries again in every frame,
+    but the stage waits for the next multiple of update_every once any channel has weights.
+    """
+    usable = [o for o in outs if o.failed or np.any(o.wng)] or outs
+    frames = sorted({t for o in usable for t in o.update_frames})
+    chunk_end = np.cumsum([o.power.shape[2] for o in outs])
+    weights = np.zeros((len(frames), chunk_end[-1], outs[0].power.shape[3], n_ant), dtype)
+    wng = np.zeros(weights.shape[:3])
+    for o, end in zip(outs, chunk_end):
+        chunk = slice(end - o.power.shape[2], end)
+        in_force = np.searchsorted(o.update_frames, frames, side="right") - 1
+        for k, i in enumerate(in_force):
+            if i >= 0:
+                weights[k, chunk], wng[k, chunk] = o.weights[i], o.wng[i]
+    return frames, weights, wng
 
 
 def n_ant_good(good: np.ndarray) -> np.ndarray:

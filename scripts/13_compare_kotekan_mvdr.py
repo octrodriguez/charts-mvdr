@@ -32,7 +32,8 @@ import numpy as np
 
 from charts_mvdr.data_io import load_window_dir_meta
 from charts_mvdr.stage_reference import (StageConfig, load_correlation_stack, load_gains,
-                                         read_stage_power, read_stage_weights, run_stage)
+                                         read_stage_power, read_stage_weights, run_stage,
+                                         stack_updates)
 
 
 def parse_args(argv=None):
@@ -98,20 +99,16 @@ def main(argv=None):
                         interpolate=args.interpolate_gains)
              if args.gains is not None else None)
 
-    ref_p, ref_w, ref_wng = [], [], []
-    upd = nwin = None
+    outs = []
     for i0 in range(0, nf, args.chunk):
         ch = np.arange(i0, min(nf, i0 + args.chunk))
         _, S = load_correlation_stack(corr_dir, nf, na, ch)
         out = run_stage(S, freqs_mhz[ch] * 1e6, cfg,
                         gains=None if gains is None else gains[ch])
-        ref_p.append(out.power)
-        ref_w.append(np.asarray(out.weights))
-        ref_wng.append(np.asarray(out.wng))
-        upd, nwin = out.update_frames, out.n_window
-    ref_p = np.concatenate(ref_p, axis=2)
-    ref_w = np.concatenate(ref_w, axis=1)
-    ref_wng = np.concatenate(ref_wng, axis=1)
+        outs.append(out)
+    nwin = out.n_window
+    ref_p = np.concatenate([o.power for o in outs], axis=2)
+    upd, ref_w, ref_wng = stack_updates(outs, na)
 
     n_ref, n_st = ref_p.shape[1], P.shape[1]
     n = min(n_ref, n_st)
@@ -122,6 +119,8 @@ def main(argv=None):
     if st_upd != upd_common:
         print(f"update frames differ: stage {st_upd[:10]}..., reference {upd_common[:10]}...")
         ok = False
+    elif not upd_common:
+        print("weights: no update in either")
     else:
         k = len(upd_common)
         if list(W["n_window"][:k]) != [int(nwin[t]) for t in upd_common]:
@@ -129,8 +128,14 @@ def main(argv=None):
             ok = False
         dw = np.linalg.norm(W["weights"][:k] - ref_w[:k], axis=-1)
         nw = np.linalg.norm(ref_w[:k], axis=-1)
-        rel_w = float(np.max(dw[nw > 0] / nw[nw > 0])) if k else 0.0
-        rel_wng = float(np.max(np.abs(W["wng"][:k] - ref_wng[:k]) / ref_wng[:k])) if k else 0.0
+        has = nw > 0                                # (update, channel, beam) with weights
+        n_only = int(np.count_nonzero(dw[~has]))
+        if n_only:
+            print(f"weights only in the stage: {n_only} of {has.size} (update, channel, beam)")
+            ok = False
+        dg = np.abs(W["wng"][:k] - ref_wng[:k])
+        rel_w = float(np.max(dw[has] / nw[has], initial=0.0))
+        rel_wng = float(np.max(dg[has] / ref_wng[:k][has], initial=0.0))
         print(f"weights: {k} updates, max rel {rel_w:.2e}; WNG max rel {rel_wng:.2e}")
         ok &= rel_w < args.tol and rel_wng < args.tol
     a, b = P[:, :n], ref_p[:, :n]
@@ -138,13 +143,20 @@ def main(argv=None):
         print(f"NaN pattern differs: stage {int(np.isnan(a).sum())}, "
               f"reference {int(np.isnan(b).sum())}")
         ok = False
+    n_zero = int(np.count_nonzero(a[b == 0]))
+    if n_zero:
+        print(f"power only in the stage: {n_zero} values where the reference is 0")
+        ok = False
     fin = np.isfinite(b) & (b != 0)
     rel_p = np.abs(a[fin] - b[fin]) / np.abs(b[fin])
     for name, plane in (("DFT", 0), ("MVDR", 1)):
         m = fin[plane]
+        if not m.any():
+            print(f"power {name}: no value in the reference")
+            continue
         r = np.abs(a[plane][m] - b[plane][m]) / np.abs(b[plane][m])
         print(f"power {name}: max rel {r.max():.2e}, median {np.median(r):.2e}")
-    ok &= bool(rel_p.max() < args.tol)
+    ok &= bool(np.max(rel_p, initial=0.0) < args.tol)
     print(f"MVDR STAGE {'MATCH' if ok else 'MISMATCH'} (tol {args.tol:g})")
 
     if args.out is not None:

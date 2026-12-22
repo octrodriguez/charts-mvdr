@@ -193,7 +193,11 @@ def main() -> None:
                           "kl_range": (F_rng[c], n_rng[c])}[name]
                 Wn[c] = (mvdr_weights(F, d, loading=args.loading, loading_ref="noise")[0]
                          if n_F else dft_weights(d)[0])
+        flag |= ~np.isfinite(Wn).all(axis=1)            # singular covariance: no weights
         W[name] = Wn.conj().astype(np.complex64)
+    if flag.all():
+        raise SystemExit("every channel is flagged or has no weights (singular covariance): "
+                         "no beam to show; use --loading > 0 or check the inputs")
 
     # Time grid covering the off-local and on frames of every channel
     t0 = max(times.min(), t_top - args.local_s - frame_s)

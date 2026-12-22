@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .beamforming import steering_vectors
+from .beamforming import positive_definite, reference_eigenvalue, steering_vectors
 from .stage_reference import window_indices
 
 SIDECAR_KEYS = ("created_utc", "valid_from_utc", "valid_to_utc", "calibrator", "ref_ant",
@@ -110,25 +110,29 @@ LOADING_REFS = ("median", "min")
 
 
 def batched_mvdr(F, a, loading: float, loading_ref: str = "median"):
-    """MVDR weights for many channels: F (n_chan, n, n), a (n_chan, n).
+    """MVDR weights for many channels: F (n_chan, n, n), a (n_chan, n) or (1, n).
 
     delta = loading x reference eigenvalue of F per channel:
       "median"  median eigenvalue, the noise floor when the sources are few
                 compared with n / 2 (rule of the Kotekan stage, loading_ref "noise");
       "min"     smallest eigenvalue, for small arrays where interference lifts
                 the median (with n = 4, two or more strong components already do).
-    Returns w (n_chan, n) with w^H a = 1.
+    Returns w (n_chan, n) with w^H a = 1, NaN in a channel where F + delta I is not positive
+    definite (see beamforming.positive_definite).
     """
     if loading_ref not in LOADING_REFS:
         raise ValueError(f"loading_ref must be one of {LOADING_REFS}, got {loading_ref!r}")
     n = F.shape[-1]
     ev = np.linalg.eigvalsh(F)
-    ref = np.median(ev, axis=-1) if loading_ref == "median" else np.maximum(ev[..., 0], 0.0)
-    delta = loading * ref
-    Rl = F + delta[:, None, None] * np.eye(n)[None]
-    X = np.linalg.solve(Rl, a[..., None])[..., 0]
-    denom = np.einsum("ci,ci->c", a.conj(), X)
-    return X / denom[:, None]
+    delta = loading * reference_eigenvalue(ev, loading_ref)
+    ok = positive_definite(ev, delta)
+    a = np.broadcast_to(a, F.shape[:2])
+    Rl = F[ok] + delta[ok, None, None] * np.eye(n)[None]
+    X = np.linalg.solve(Rl, a[ok][..., None])[..., 0]
+    denom = np.einsum("ci,ci->c", a[ok].conj(), X)
+    w = np.full(a.shape, np.nan, dtype=np.result_type(X, np.complex128))
+    w[ok] = X / denom[:, None]
+    return w
 
 
 def run_tracking(vis, freqs_hz, pos_x, pos_y, look_lm, gains=None, half_window: int = 10,

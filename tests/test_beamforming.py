@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 
 from charts_mvdr import sim_cpu as sc
-from charts_mvdr.beamforming import mvdr_weights, noise_floor
+from charts_mvdr.beamforming import loading_delta, mvdr_weights, noise_floor, reference_eigenvalue
+from charts_mvdr.nulling import mvdr_filter
+from charts_mvdr.tracking import batched_mvdr
 
 F0 = 344.1e6
 SUN, RFI = (0.47, 0.48), (-0.830, -0.482)
@@ -165,3 +167,109 @@ def test_beam_response_mvdr_null_and_unit_gain():
     assert beam_response(w, -0.3, 0.4, f, x, y)[0] < 1e-4
     # vectorized over directions
     assert beam_response(w, [0.2, -0.3], [0.1, 0.4], f, x, y).shape == (2,)
+
+
+def test_reference_eigenvalue_is_zero_for_rounding_noise():
+    """n eps lambda_max = 40 eps here; the median is not touched."""
+    eps = np.finfo(float).eps
+    ev = np.array([[lo, 2.0, 3.0, 10.0] for lo in (1.0, 400 * eps, 20 * eps, -20 * eps, -1e-3)])
+    np.testing.assert_array_equal(reference_eigenvalue(ev, "min"), [1.0, 400 * eps, 0, 0, 0])
+    np.testing.assert_array_equal(reference_eigenvalue(ev, "median"), 2.5)
+    # single precision: one eps (1.2e-7), whatever n is, because the solver works in double
+    single = np.array([[lo] + 63 * [1.0] for lo in (1e-7, 1e-6)], dtype=np.float32)
+    np.testing.assert_array_equal(reference_eigenvalue(single, "min"), single[:, 0] * [0, 1])
+    assert loading_delta(np.diag([-1e-3, 2, 3, 10]), 50.0, "min") == 0
+
+
+def draws(rng, n, kind, m=200):
+    """m covariances (m, n, n) and steering vectors (m, n)."""
+    K = max(1, n // 4) if kind == "few samples" else 3 * n
+    x = rng.standard_normal((m, n, K)) + 1j * rng.standard_normal((m, n, K))
+    if kind == "zero input":
+        x[:, 1] = 0
+    elif kind == "equal inputs":
+        x[:, 1] = x[:, 0]
+    return x @ np.conj(np.swapaxes(x, 1, 2)) / K, np.exp(1j * rng.uniform(0, 2 * np.pi, (m, n)))
+
+
+@pytest.mark.parametrize("dtype", [np.complex128, np.complex64])
+@pytest.mark.parametrize("loading", [1.0, 10.0, 1000.0])
+@pytest.mark.parametrize("n", [4, 16])
+@pytest.mark.parametrize("kind", ["zero input", "equal inputs", "few samples"])
+def test_singular_covariance_gives_nan(kind, n, loading, dtype):
+    """The smallest eigenvalue of a singular covariance is rounding noise: no multiple of it may
+    give weights. Many draws, because its sign is random. The median loading solves the first two
+    kinds; with less than n / 2 samples the median is rounding noise too."""
+    F, a = draws(np.random.default_rng(5), n, kind)
+    F = F.astype(dtype)
+    assert np.isnan(batched_mvdr(F, a, loading, "min")).all()
+    assert np.isnan(mvdr_filter(F, loading, "min")).all()
+    assert all(np.isnan(mvdr_weights(R, d, loading, "min")).all() for R, d in zip(F, a))
+    w, Q = batched_mvdr(F, a, loading, "median"), mvdr_filter(F, loading, "median")
+    one = np.array([mvdr_weights(R, d, loading, "noise")[0] for R, d in zip(F, a)])
+    if kind == "few samples":
+        assert np.isnan(w).all() and np.isnan(Q).all() and np.isnan(one).all()
+    else:
+        tol = 1e-3 if dtype == np.complex64 else 1e-9
+        np.testing.assert_allclose(np.einsum("ci,ci->c", w.conj(), a), 1.0, atol=tol)
+        np.testing.assert_allclose(one, w, atol=tol)
+        assert np.isfinite(Q).all()
+
+
+def test_singular_channel_does_not_touch_the_others():
+    F, a = draws(np.random.default_rng(6), 8, "healthy", m=6)
+    w, Q = batched_mvdr(F, a, 10.0, "min"), mvdr_filter(F, 10.0, "min")
+    G = F.copy()
+    G[[1, 4], 2] = G[[1, 4], :, 2] = 0
+    keep = [0, 2, 3, 5]
+    for new, old in ((batched_mvdr(G, a, 10.0, "min"), w), (mvdr_filter(G, 10.0, "min"), Q)):
+        np.testing.assert_array_equal(new[keep], old[keep])
+        assert np.isnan(new[[1, 4]]).all()
+
+
+@pytest.mark.parametrize("ref", ["min", "median"])
+def test_strong_interference_is_not_singular(ref):
+    """64 inputs, 90 dB per input over the noise: lambda_max / lambda_min = 6e10."""
+    s = np.exp(1j * np.random.default_rng(7).uniform(0, 2 * np.pi, 64))
+    F = (np.eye(64) + 1e9 * np.outer(s, s.conj()))[None]
+    a = np.ones((1, 64), dtype=complex)
+    w = batched_mvdr(F, a, 1.0, ref)
+    assert np.vdot(w[0], a[0]) == pytest.approx(1.0)
+    assert 20 * np.log10(abs(np.vdot(w[0], s))) < -150
+    assert np.isfinite(mvdr_filter(F, 1.0, ref)).all()
+
+
+@pytest.mark.parametrize("loading, ref", [(0.0, "min"), (1.0, "min"), (10.0, "median")])
+def test_healthy_single_precision_covariance_keeps_its_weights(loading, ref):
+    """64 inputs, 36 dB per input over the noise, 72 samples: a condition number of about 80 dB
+    is still far above the rounding of complex64, as in 03_validate_mvdr.py --sweep k."""
+    rng = np.random.default_rng(8)
+    n, K = 64, 72
+    s = np.exp(1j * rng.uniform(0, 2 * np.pi, (6, n, 1)))
+    x = rng.standard_normal((6, n, K)) + 1j * rng.standard_normal((6, n, K))
+    x += 4.0 * s * (rng.standard_normal((6, 1, K)) + 1j * rng.standard_normal((6, 1, K)))
+    x = x.astype(np.complex64)
+    F = x @ np.conj(np.swapaxes(x, 1, 2)) / np.float32(K)
+    a = np.exp(1j * rng.uniform(0, 2 * np.pi, (6, n)))
+    assert F.dtype == np.complex64
+    w, w64 = batched_mvdr(F, a, loading, ref), batched_mvdr(F.astype(complex), a, loading, ref)
+    np.testing.assert_allclose(w, w64, atol=2e-3 * np.abs(w64).max())
+    same = {"median": "noise", "min": "min"}[ref]
+    one = [mvdr_weights(R, d, loading, same)[0] for R, d in zip(F, a)]
+    np.testing.assert_allclose(one, w, atol=2e-3 * np.abs(w64).max())
+    Q = mvdr_filter(F, loading, ref)
+    assert np.isfinite(Q).all() and Q.dtype == np.complex64
+
+
+def test_one_steering_vector_for_every_channel():
+    F, a = draws(np.random.default_rng(9), 8, "healthy", m=5)
+    each = np.repeat(a[:1], 5, axis=0)
+    np.testing.assert_array_equal(batched_mvdr(F, a[:1], 1.0), batched_mvdr(F, each, 1.0))
+
+
+def test_mvdr_weights_nan_input_gives_nan():
+    R, a = covariance(50.0)
+    R = R.copy()
+    R[3, 3] = np.nan
+    for ref in ("trace", "noise", "min", "absolute"):
+        assert np.isnan(mvdr_weights(R, a, 0.1, ref)).all()

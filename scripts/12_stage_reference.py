@@ -31,7 +31,7 @@ import numpy as np
 
 from charts_mvdr.data_io import load_window_dir_meta
 from charts_mvdr.stage_reference import (StageConfig, load_correlation_stack, load_gains,
-                                         run_stage)
+                                         run_stage, stack_updates)
 
 
 def parse_args(argv=None):
@@ -95,27 +95,29 @@ def main(argv=None):
                             interpolate=args.interpolate_gains)
                  if args.gains is not None else None)
 
-    powers, weights, wngs = [], [], []
+    outs = []
     for i0 in range(0, channels.size, args.chunk):
         ch = channels[i0:i0 + args.chunk]
         dump_idx, S = load_correlation_stack(args.corr_dir, args.num_freq, args.num_ant, ch)
         g = None if gains_all is None else gains_all[ch]
         out = run_stage(S, freqs_mhz[ch] * 1e6, cfg, gains=g)
-        powers.append(out.power)
-        weights.append(np.asarray(out.weights, dtype=np.complex64))
-        wngs.append(np.asarray(out.wng, dtype=np.float32))
+        out.weights = [w.astype(np.complex64) for w in out.weights]     # as saved; less memory
+        outs.append(out)
         print(f"channels {ch[0]}-{ch[-1]}: {S.shape[0]} frames, "
               f"{len(out.update_frames)} updates", flush=True)
 
+    update_frames, weights, wng = stack_updates(outs, args.num_ant, np.complex64)
+    if not update_frames:
+        print("no channel got MVDR weights; the file has only the DFT power")
     params = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.out,
-        power=np.concatenate(powers, axis=2).astype(np.float32),
+        power=np.concatenate([o.power for o in outs], axis=2).astype(np.float32),
         n_window=out.n_window, dump_index=np.asarray(dump_idx), channels=channels,
         freqs_mhz=freqs_mhz[channels], beams=beams,
-        update_frames=np.asarray(out.update_frames),
-        weights=np.concatenate(weights, axis=1), wng=np.concatenate(wngs, axis=1),
+        update_frames=np.asarray(update_frames, dtype=int),
+        weights=weights, wng=wng.astype(np.float32),
         params=json.dumps(params),
     )
     print(f"saved {args.out}")

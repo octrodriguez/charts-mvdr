@@ -109,15 +109,48 @@ def noise_floor(R: np.ndarray) -> float:
     return float(np.median(np.linalg.eigvalsh(R)))
 
 
-def loading_delta(R: np.ndarray, loading: float, loading_ref: str) -> float:
+def _rounding(ev: np.ndarray) -> float:
+    """Relative rounding level of the eigenvalues ev (..., n) of a matrix.
+
+    NumPy always computes them in double precision: n eps. For a complex64 matrix (float32
+    eigenvalues) the rounding of the matrix itself is larger: one eps of single precision.
+    """
+    return max(ev.shape[-1] * np.finfo(np.float64).eps, float(np.finfo(ev.dtype).eps))
+
+
+def reference_eigenvalue(ev: np.ndarray, which: str) -> np.ndarray:
+    """Eigenvalue that scales the loading: smallest ("min") or median ("noise", "median").
+
+    ev: eigenvalues in ascending order (..., n). The result is 0 where that eigenvalue is only
+    rounding noise. In a singular matrix the smallest eigenvalue is such noise, of either sign,
+    and times a large loading it would look like a real loading.
+    """
+    ref = ev[..., 0] if which == "min" else np.median(ev, axis=-1)
+    return np.where(ref > _rounding(ev) * ev[..., -1], ref, 0.0)
+
+
+def positive_definite(ev: np.ndarray, delta) -> np.ndarray:
+    """True where F + delta I is positive definite to working precision.
+
+    ev: eigenvalues of F in ascending order (..., n); delta: loading per matrix (...). It is
+    False for fewer samples than elements, an element with only zeros or two equal elements,
+    when the loading adds nothing. MVDR has no answer there, so the functions of this package
+    return NaN. An F that is a difference of cumulative sums (cadence, nulling) has more
+    rounding than this, so two equal elements can still pass there.
+    """
+    return ev[..., 0] + delta > _rounding(ev) * (ev[..., -1] + delta)
+
+
+def loading_delta(R: np.ndarray, loading: float, loading_ref: str, ev=None) -> float:
     """Diagonal loading delta = loading x the reference of mvdr_weights (same rule as the
-    Kotekan chartsMVDRBeams stage)."""
+    Kotekan chartsMVDRBeams stage). ev: eigenvalues of R in ascending order, if known."""
     if loading_ref == "trace":
         return loading * float(np.real(np.trace(R))) / R.shape[0]
-    if loading_ref == "noise":
-        return loading * noise_floor(R) if loading else 0.0
-    if loading_ref == "min":
-        return loading * max(float(np.linalg.eigvalsh(R)[0]), 0.0) if loading else 0.0
+    if loading_ref in ("noise", "min"):
+        if not loading:
+            return 0.0
+        ev = np.linalg.eigvalsh(R) if ev is None else ev
+        return loading * float(reference_eigenvalue(ev, loading_ref))
     if loading_ref == "absolute":
         return loading
     raise ValueError(f"loading_ref must be one of {LOADING_REFS}, got {loading_ref!r}")
@@ -136,14 +169,22 @@ def mvdr_weights(R: np.ndarray, A: np.ndarray, loading: float = 0.0,
                   In the 03_validate_mvdr sweep (N = 64, INR = 20 dB, K = 1536),
                   10-1000 sigma_n^2 stayed within 0.5 dB of the optimum for
                   steering phase errors up to 5 deg rms (30-1000 for 15 deg).
-      "min"       smallest eigenvalue of R, clipped at 0: for small arrays, where
-                  interference lifts the median.
+      "min"       smallest eigenvalue of R: for small arrays, where interference lifts
+                  the median.
       "absolute"  delta = loading, in the units of R.
-    Returns an array with the same shape as A (n_dir, n_ant).
+    Returns an array with the same shape as A (n_dir, n_ant), NaN where R + delta I is not
+    positive definite (see positive_definite).
     """
     A = np.atleast_2d(A)
     N = R.shape[0]
-    Rl = R + loading_delta(R, loading, loading_ref) * np.eye(N)
+    none = np.full(A.shape, np.nan, dtype=np.complex128)
+    if not np.isfinite(R).all():                          # eigvalsh would raise
+        return none
+    ev = np.linalg.eigvalsh(R)
+    delta = loading_delta(R, loading, loading_ref, ev)
+    if not positive_definite(ev, delta):
+        return none
+    Rl = R + delta * np.eye(N)
     X = np.linalg.solve(Rl, A.T)                          # (n_ant, n_dir) = R^-1 a
     denom = np.einsum("in,in->n", A.T.conj(), X)          # a^H R^-1 a
     return (X / denom).T

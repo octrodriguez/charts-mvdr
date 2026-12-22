@@ -268,6 +268,45 @@ def test_failed_channel_keeps_previous_weights():
     assert none.update_frames == [] and np.isnan(none.power[1]).all()
 
 
+@pytest.mark.parametrize("loading", [1.0, 10.0, 1000.0])
+def test_input_that_stops_gives_no_weights_with_min_loading(loading):
+    """Input 1 gives only zeros but keeps its gain: with loading_ref "min" no channel gets
+    weights, instead of weights that sit on the dead input."""
+    S, x, y = scene(n_frames=6, n_chan=2)
+    S = S.copy()
+    S[:, :, 1] = S[:, :, :, 1] = 0
+    out = run_stage(S, [F0, F0], cfg(x, y, half_window=2, loading=loading, loading_ref="min"))
+    assert out.update_frames == [] and np.isnan(out.power[1]).all()
+
+
+@pytest.mark.parametrize("blank", [slice(0, 5), slice(5, None), slice(None)])
+def test_stack_updates_equals_a_run_of_all_channels(blank):
+    """Channel chunks with different update frames (channel 1 blanked early, late or always) give
+    the updates of one run over every channel."""
+    from charts_mvdr.stage_reference import stack_updates
+
+    S, x, y = scene(n_frames=10, n_chan=2)
+    S = S.copy()
+    S[blank, 1] = 0
+    c = cfg(x, y, half_window=2, guard=1, min_frames=2, loading=1.0, loading_ref="min")
+    whole = run_stage(S, [F0, F0], c)
+    parts = [run_stage(S[:, [i]], [F0], c) for i in (0, 1)]
+    frames, weights, wng = stack_updates(parts, x.size)
+    assert frames == whole.update_frames
+    np.testing.assert_array_equal(weights, np.asarray(whole.weights))
+    np.testing.assert_array_equal(wng, np.asarray(whole.wng))
+    frames, weights, wng = stack_updates([run_stage(0 * S, [F0, F0], c)], x.size)
+    assert frames == [] and weights.shape == (0, 2, 1, x.size) and wng.shape == (0, 2, 1)
+    # a channel without any gain has no say in when there is an update
+    g = np.ones((2, x.size), complex)
+    g[0] = np.nan
+    whole = run_stage(S, [F0, F0], c, gains=g)
+    parts = [run_stage(S[:, [i]], [F0], c, gains=g[[i]]) for i in (0, 1)]
+    frames, weights, wng = stack_updates(parts, x.size)
+    assert frames == whole.update_frames
+    np.testing.assert_array_equal(weights, np.asarray(whole.weights).reshape(weights.shape))
+
+
 def test_load_correlation_stack_roundtrip(tmp_path):
     import importlib.util
     from pathlib import Path
@@ -337,8 +376,10 @@ def _write_raw(path, payload: bytes, meta: bytes = b"m" * 21):
         f.write(payload)
 
 
-def _fake_kotekan_run(tmp_path, n_frames=8, perturb=0.0):
-    """Correlation dumps plus stage output files written from the reference itself."""
+def _fake_kotekan_run(tmp_path, n_frames=8, perturb=0.0, dead=(), loading_ref="noise",
+                      empty=(), gains=None):
+    """Correlation dumps plus stage output files written from the reference itself. Antenna 1 has
+    only zeros in the channels of dead; the channels of empty have no data."""
     import importlib.util
     from pathlib import Path
 
@@ -349,6 +390,9 @@ def _fake_kotekan_run(tmp_path, n_frames=8, perturb=0.0):
     tdio = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tdio)
     S, x, y = scene(n_frames=n_frames, n_chan=3, burst_frame=4)
+    S[:, list(empty)] = 0
+    S[:, list(dead), 1] = 0
+    S[:, list(dead), :, 1] = 0
     win, run = tmp_path / "win", tmp_path / "run"
     (run / "corr").mkdir(parents=True)
     (run / "mvdr").mkdir()
@@ -363,8 +407,8 @@ def _fake_kotekan_run(tmp_path, n_frames=8, perturb=0.0):
 
     _, Sr = load_correlation_stack(run / "corr", 3, x.size)
     cfgr = StageConfig(beams=beams, positions_x_m=x, positions_y_m=y, samples_per_frame=KS,
-                       half_window=3)
-    ref = run_stage(Sr, np.full(3, F0), cfgr)
+                       half_window=3, loading_ref=loading_ref)
+    ref = run_stage(Sr, np.full(3, F0), cfgr, gains=gains)
     for t in range(n_frames):
         p = ref.power[:, t].astype("<f4") * (1 + perturb)
         _write_raw(run / "mvdr" / f"mvdr_power_{t:07d}.bin", p.tobytes())
@@ -405,6 +449,81 @@ def test_compare_script(tmp_path, perturb, code):
     assert r.returncode == code, r.stdout + r.stderr
     assert ("MVDR STAGE MATCH" in r.stdout) == (code == 0)
     assert np.load(tmp_path / "st.npz")["power"].shape == (2, 8, 3, 2)
+
+
+def _run_script(name, *args):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / name
+    return subprocess.run([sys.executable, str(path), *map(str, args)],
+                          capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("dead", [(1,), (0, 1, 2)])
+def test_scripts_with_channels_that_never_get_weights(tmp_path, dead):
+    """An input of only zeros and loading_ref "min", in one channel and in all of them."""
+    run, win, ref, n = _fake_kotekan_run(tmp_path, dead=dead, loading_ref="min")
+    out = tmp_path / "ref.npz"
+    common = ["--window-dir", win, "--num-freq", 3, "--num-ant", n, "--half-window", 3,
+              "--chunk", 1, "--beams", -0.1, 0.25, 0.5, 0.2, "--loading-ref", "min"]
+    r = _run_script("12_stage_reference.py", "--corr-dir", run / "corr", "--out", out, *common)
+    assert r.returncode == 0, r.stderr
+    z = np.load(out)
+    assert z["update_frames"].tolist() == ref.update_frames
+    assert z["weights"].shape == (len(ref.update_frames), 3, 2, n)
+    assert z["weights"].dtype == np.complex64
+    assert np.isfinite(z["power"][0]).all()
+    assert np.flatnonzero(np.isnan(z["power"][1]).all(axis=(0, 2))).tolist() == list(dead)
+    r = _run_script("13_compare_kotekan_mvdr.py", "--run-dir", run, *common)
+    assert r.returncode == 0 and "MVDR STAGE MATCH" in r.stdout, r.stdout + r.stderr
+
+
+def test_compare_script_reports_weights_only_in_the_stage(tmp_path):
+    """The stage gives weights to a singular channel; the reference ("min") does not."""
+    run, win, _, n = _fake_kotekan_run(tmp_path, dead=(1,), loading_ref="noise")
+    r = _run_script("13_compare_kotekan_mvdr.py", "--run-dir", run, "--window-dir", win,
+                    "--num-freq", 3, "--num-ant", n, "--half-window", 3,
+                    "--beams", -0.1, 0.25, 0.5, 0.2, "--loading-ref", "min")
+    assert r.returncode == 1, r.stderr
+    assert "weights only in the stage: 16 of 48" in r.stdout
+
+
+@pytest.mark.parametrize("why", ["no gains", "no data"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_compare_script_channel_with_nothing(tmp_path, why, ok):
+    """Channel 1 has no gains (DFT power NaN) or no data (0): the stage must write the same."""
+    empty = (1,) if why == "no data" else ()
+    gains = np.ones((3, 16), complex)
+    gains[1] = np.nan if why == "no gains" else 1
+    np.save(tmp_path / "g.npy", gains)
+    run, win, ref, n = _fake_kotekan_run(tmp_path, empty=empty, gains=gains)
+    assert np.all(np.isnan(ref.power[0][:, 1]) if why == "no gains" else ref.power[0][:, 1] == 0)
+    if not ok:
+        for t in range(ref.power.shape[1]):
+            p = ref.power[:, t].astype("<f4")
+            p[0, 1] = 123.0
+            _write_raw(run / "mvdr" / f"mvdr_power_{t:07d}.bin", p.tobytes())
+    r = _run_script("13_compare_kotekan_mvdr.py", "--run-dir", run, "--window-dir", win,
+                    "--num-freq", 3, "--num-ant", n, "--half-window", 3,
+                    "--beams", -0.1, 0.25, 0.5, 0.2, "--gains", tmp_path / "g.npy")
+    assert f"MVDR STAGE {'MATCH' if ok else 'MISMATCH'} " in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("wrong", ["weights", "wng"])
+def test_compare_script_checks_weights_and_wng_apart(tmp_path, wrong):
+    run, win, ref, n = _fake_kotekan_run(tmp_path)
+    for i, t in enumerate(ref.update_frames):
+        w = ref.weights[i].conj() if wrong == "weights" else ref.weights[i]
+        g = 2 * ref.wng[i] if wrong == "wng" else ref.wng[i]
+        _write_raw(run / "mvdr" / f"mvdr_weights_{i:07d}.bin",
+                   np.array([t, ref.n_window[t]], "<i8").tobytes()
+                   + w.astype("<c8").tobytes() + g.astype("<f4").tobytes())
+    r = _run_script("13_compare_kotekan_mvdr.py", "--run-dir", run, "--window-dir", win,
+                    "--num-freq", 3, "--num-ant", n, "--half-window", 3,
+                    "--beams", -0.1, 0.25, 0.5, 0.2)
+    assert r.returncode == 1 and "MISMATCH" in r.stdout, r.stdout + r.stderr
 
 
 def test_default_window():

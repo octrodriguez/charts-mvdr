@@ -18,11 +18,11 @@ T, N = 256, 16
 FRAME = T * 10e-6 / 3
 
 
-def make_window(tmp, rfi_amp, seed=3, switch_t=None):
+def make_window(tmp, rfi_amp, seed=3, switch_t=None, empty_channel=None):
     """4 x 4 grid, 6 channels over 300-400.5 MHz, DM 1 burst (sweep ~20 ms) at
     (-0.1, 0.25); persistent interferer on channel 2 in a DFT sidelobe. With
     switch_t the interferer jumps to another direction at that time (a state change
-    like MUOS)."""
+    like MUOS). The samples of empty_channel are 0."""
     rng = np.random.default_rng(seed)
     k = np.arange(N)
     x, y = (k % 4) * 0.6, (k // 4) * 0.6
@@ -58,6 +58,8 @@ def make_window(tmp, rfi_amp, seed=3, switch_t=None):
                 eb = steering_vectors(0.15, 0.25, f, x, y)
                 v += rfi_amp * cn(T, 1) * np.where(late[:, None], eb, ea)
             V[:, c] = np.clip(np.rint(v.real), -7, 7) + 1j * np.clip(np.rint(v.imag), -7, 7)
+            if c == empty_channel:
+                V[:, c] = 0
         write_baseband(d / f"w_{fi:07d}.bin", V)
         write_astron(tmp / "corr" / f"corr_{fi:07d}.bin", correlate(V))
     return d
@@ -115,6 +117,19 @@ def test_kl_range_before_and_after_a_state_change(tmp_path):
     # other channels unaffected by the choice of training frames
     np.testing.assert_allclose(after["kl_range_snr_ch"][:2], before["kl_range_snr_ch"][:2],
                                rtol=0.2)
+
+
+def test_channel_without_weights_is_flagged(tmp_path):
+    make_window(tmp_path, rfi_amp=0.0, empty_channel=1)
+    z, _ = run(tmp_path)
+    assert np.flatnonzero(z["flag"]).tolist() == [1, 5]          # 5: cut by the simulator
+    assert np.all(z["kl_local_snr_ch"][[0, 2, 3, 4]] > 5)
+
+
+def test_no_channel_left_ends_with_a_message(tmp_path):
+    make_window(tmp_path, rfi_amp=0.0)
+    r = run(tmp_path, "--flag-channels", *map(str, range(6)), ok=False)
+    assert r.returncode != 0 and "no beam to show" in r.stderr and "Traceback" not in r.stderr
 
 
 def test_kl_range_needs_train_range(tmp_path):

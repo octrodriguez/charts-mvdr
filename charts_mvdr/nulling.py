@@ -30,7 +30,7 @@ from __future__ import annotations
 import numpy as np
 
 from charts_mvdr import real_io, tracking
-from charts_mvdr.beamforming import steering_vectors
+from charts_mvdr.beamforming import positive_definite, reference_eigenvalue, steering_vectors
 
 LOADING_REFS = ("median", "min")
 
@@ -175,12 +175,15 @@ def whitened_projector(R, k=None, thresh=None, whiten="noise", kmax=None):
 
 
 def mvdr_filter(F, loading=0.1, loading_ref="median"):
-    """Q = (F + delta I)^-1, delta = loading x (median or smallest eigenvalue of F)."""
+    """Q = (F + delta I)^-1, delta = loading x (median or smallest eigenvalue of F).
+
+    NaN where F + delta I is not positive definite (see beamforming.positive_definite)."""
     if loading_ref not in LOADING_REFS:
         raise ValueError(f"loading_ref must be one of {LOADING_REFS}")
     ev, U = np.linalg.eigh(F)
-    ref = np.median(ev, axis=-1) if loading_ref == "median" else np.maximum(ev[..., 0], 0.0)
-    inv = 1.0 / np.clip(ev + loading * ref[..., None], 1e-300, None)
+    delta = loading * reference_eigenvalue(ev, loading_ref)
+    ok = positive_definite(ev, delta)[..., None]
+    inv = np.divide(1.0, ev + delta[..., None], out=np.full(ev.shape, np.nan, ev.dtype), where=ok)
     return (U * inv[..., None, :]) @ np.conj(np.swapaxes(U, -1, -2))
 
 
