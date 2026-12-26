@@ -77,7 +77,9 @@ cd $SCRATCH/charts-mvdr
 pip install -e .
 ```
 
-The package is then importable from any directory as `charts_mvdr`.
+The package is then importable from any directory as `charts_mvdr`. The test suite also needs
+`pip install -e ".[test]"`; tests that need `charts-utils`, `charts_constants` or `fitburst` are
+skipped without them.
 
 ## Environment
 
@@ -246,6 +248,7 @@ python scripts/17_real_nulling.py --vis <vis.npz> --gains <gains_sun_*.npz> \
 # kotekan_gains.py. Real frames need --sign -1. Gains outside the solved range keep the fitted
 # delay (--gain-edge linear, default). With few antennas use
 # --loading-ref min: interference lifts the median eigenvalue and MVDR collapses to DFT.
+# A channel with a singular covariance (e.g. an input of only zeros) gets no weights (NaN).
 python tools/fig_real_nulling.py "<label>=<run_a>/real_nulling.npz" "<label>=<run_b>/real_nulling.npz" \
     --rfi <MHz ranges> --clean <MHz ranges> --out <figure.png>
 
