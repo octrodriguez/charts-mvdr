@@ -100,6 +100,7 @@ GAINS_ARG=()
 [ "$CONJUGATE_GAINS" = "true" ] && GAINS_ARG+=(--conjugate-gains)
 [ -n "$GAIN_ANTENNAS" ] && GAINS_ARG+=(--gain-antennas "$GAIN_ANTENNAS")
 [ "$INTERPOLATE_GAINS" = "true" ] && GAINS_ARG+=(--interpolate-gains)
+# shellcheck disable=SC2086  # l m of every beam
 python "$MVDR/scripts/13_compare_kotekan_mvdr.py" --run-dir "$OUT" --window-dir "$WIN_DIR" \
     --beams $BEAMS --num-freq "$NUM_FREQ" --num-ant "$NUM_ANT" --half-window "$H" \
     --guard "$GUARD" --update-every "$UPDATE_EVERY" --loading "$LOADING" \

@@ -53,7 +53,7 @@ class GitHub:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
-            raise SystemExit(f"GitHub API error {e.code} on {path}: {msg}")
+            raise SystemExit(f"GitHub API error {e.code} on {path}: {msg}") from e
 
     def paged(self, path: str, limit: int, **params):
         out, page = [], 1

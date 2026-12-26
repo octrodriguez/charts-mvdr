@@ -27,7 +27,7 @@ def test_steering_vector_at_grating_lobe_equals_look():
     lobes = grating_lobes(*LOOK, f, D, D)
     assert lobes, "expected visible lobes at 399 MHz with 0.6 m spacing"
     d = steering_vectors(*LOOK, f, X, Y)[0]
-    for p, q, l, m in lobes:
+    for _, _, l, m in lobes:
         assert l * l + m * m < 1.0
         np.testing.assert_allclose(steering_vectors(l, m, f, X, Y)[0], d, atol=1e-9)
 

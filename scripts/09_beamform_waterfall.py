@@ -118,7 +118,7 @@ def main() -> None:
     try:
         burst = burst_from_events(load_events_file(args.window_dir), args.event_id)
     except ValueError as err:
-        raise SystemExit(str(err))
+        raise SystemExit(str(err)) from err
     look = tuple(args.look) if args.look else (burst["l"], burst["m"])
     steer = (look[0] + args.look_offset[0], look[1] + args.look_offset[1])
     dm, w_s, t_top = burst["dm"], burst["width_s"], burst["t_top_s"]

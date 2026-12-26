@@ -198,7 +198,7 @@ def main() -> None:
         try:
             new.append(parse_rfi(spec, lambda ch: t_arr[ch], len(events) + i + 1))
         except ValueError as err:
-            raise SystemExit(str(err))
+            raise SystemExit(str(err)) from err
     ids = [ev["event_id"] for ev in events + new]
     if len(set(ids)) != len(ids):
         raise SystemExit(f"duplicated event ids in {ids}")

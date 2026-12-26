@@ -36,8 +36,9 @@ find "$SRC/build" -type f \( -name "*.so*" -o -perm -u+x \) | while read -r f; d
 done
 
 export LD_LIBRARY_PATH="$SRC/build/external/n2k:$SRC/build/lib:$SRC/build/kotekan:${LD_LIBRARY_PATH:-}"
-if ldd "$SRC/build/kotekan/kotekan" | grep -q "not found\|GLIBC"; then
-    ldd "$SRC/build/kotekan/kotekan" | grep "not found\|GLIBC"
+# Not "ldd | grep -q": with pipefail, a grep that ends first makes the pipe fail and hides the match.
+LIBS=$(ldd "$SRC/build/kotekan/kotekan" 2>&1 || true)
+if grep "not found\|GLIBC" <<< "$LIBS"; then
     exit 1
 fi
 "$SRC/build/kotekan/kotekan" --help > /dev/null

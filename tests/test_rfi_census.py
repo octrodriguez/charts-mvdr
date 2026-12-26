@@ -207,6 +207,7 @@ def test_fdm_start_bins_match_chain_bands():
 
 def test_census_with_digital_gains(tmp_path):
     """Calibrated output is flat; the RFI is only in the gains. A / g^2 recovers it."""
+    pytest.importorskip("charts_constants")          # the script reads CHAIN_BANDS
     rng = np.random.default_rng(5)
     freqs = 300.0 + 0.3 * np.arange(F)
     rfi = np.ones(F)

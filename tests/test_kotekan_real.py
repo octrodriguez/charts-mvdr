@@ -261,7 +261,7 @@ def charts_utils_cube(out, freqs, path):
     man = json.loads((out / "manifest.json").read_text())
     e = [N_EL - 1 - a for a in ANTS]
     blocks = []
-    for b, info in sorted(man["blocks"].items()):
+    for _, info in sorted(man["blocks"].items()):
         files = sorted((out / "window").glob(f"{info['file_name']}_*.bin"))
         R = np.stack([read_astron_correlation(p, NF, N_EL) for p in files])   # (t, f, i, j)
         S = np.conj(R)[:, :, e][:, :, :, e]

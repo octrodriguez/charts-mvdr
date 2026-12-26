@@ -148,7 +148,7 @@ def parse_baseline(spec: str, n_ant: int) -> tuple[int, int]:
     try:
         a, b = [int(x.strip()) for x in spec.split(",")]
     except ValueError:
-        raise ValueError(f"--baseline must be 'a,b', got '{spec}'.")
+        raise ValueError(f"--baseline must be 'a,b', got '{spec}'.") from None
     if not (0 <= a < n_ant and 0 <= b < n_ant):
         raise ValueError(f"Antennas must be in 0..{n_ant - 1}.")
     return a, b

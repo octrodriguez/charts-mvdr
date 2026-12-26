@@ -4,7 +4,6 @@ from charts_utils.core.io import load_gpu_corr_frame, gpu_corr_to_visibilities
 from charts_utils.cal.algorithms import utvec2mat
 import numpy as np
 from scipy.linalg import inv
-from charts_utils.cal.algorithms import utvec2mat #[cite: 7]
 from charts_utils.core.kotekan import (
     KOTEKAN_GPU_N_FREQ,
     KOTEKAN_GPU_N_RECEIVERS,

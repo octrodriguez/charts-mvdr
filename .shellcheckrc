@@ -1,0 +1,3 @@
+# SC1091: files that it cannot follow. SC2012: ls on names that our own scripts write.
+# SC2015: A && B || C, used on purpose. SC2016: $ in single quotes. SC2094: read and write in one pipeline.
+disable=SC1091,SC2012,SC2015,SC2016,SC2094

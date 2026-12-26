@@ -14,3 +14,7 @@ test = ["pytest", "pyyaml", "matplotlib"]   # the scripts that the tests run als
 
 [tool.setuptools.packages.find]
 include = ["charts_mvdr*"]
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+ignore = ["B905"]

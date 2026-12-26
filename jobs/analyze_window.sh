@@ -44,11 +44,14 @@ while IFS='|' read -r name chans trange look || [ -n "$name" ]; do
   name=$(trim "$name"); chans=$(trim "$chans"); trange=$(trim "${trange:-}"); look=$(trim "${look:-}")
   [ -z "$name" ] || [[ "$name" == \#* ]] && continue
   look="${look:-$LOOK}"
-  targs=(); [ -n "$trange" ] && targs=(--t-range $trange)
+  targs=()
+  # shellcheck disable=SC2206  # two values: start and stop
+  [ -n "$trange" ] && targs=(--t-range $trange)
   TRANGES["${trange:-full}"]=1
   for d in $LOADINGS; do
     tag="05_${name}_d${d}"
     echo "== $tag"
+    # shellcheck disable=SC2086  # several channels, and l m
     python scripts/05_mvdr_correlations.py --corr-dir "$CORR_DIR" --window-dir "$WINDOW_DIR" \
         --channels $chans --look $look "${targs[@]}" --loading "$d" --loading-ref noise \
         "${EXTRA[@]}" --out "$OUT_DIR/$tag" > "$OUT_DIR/$tag.txt" 2>&1 || echo "   FAILED (see $OUT_DIR/$tag.txt)"
@@ -56,9 +59,12 @@ while IFS='|' read -r name chans trange look || [ -n "$name" ]; do
 done < "$RUNS_FILE"
 
 for trange in "${!TRANGES[@]}"; do
-  targs=(); [ "$trange" != full ] && targs=(--t-range $trange)
+  targs=()
+  # shellcheck disable=SC2206  # two values: start and stop
+  [ "$trange" != full ] && targs=(--t-range $trange)
   tag="06_${trange// /-}"
   echo "== $tag"
+  # shellcheck disable=SC2086  # l m
   python scripts/06_saturation_analysis.py --window-dir "$WINDOW_DIR" --corr-dir "$CORR_DIR" \
       --look $LOOK "${targs[@]}" --out "$OUT_DIR/$tag" > "$OUT_DIR/$tag.txt" 2>&1 \
       || echo "   FAILED (see $OUT_DIR/$tag.txt)"

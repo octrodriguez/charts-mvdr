@@ -306,7 +306,7 @@ def main() -> None:
             npz, side = build_export(wf, args.beam, args.df_mhz, args.perturb, args.margin_s,
                                      dm_perturb=args.dm_perturb)
         except ValueError as err:
-            raise SystemExit(str(err))
+            raise SystemExit(str(err)) from err
         args.out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(args.out, **npz)
         args.out.with_suffix(".json").write_text(json.dumps(side, indent=2))

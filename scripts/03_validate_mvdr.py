@@ -387,7 +387,7 @@ def sweep_leo(args, out: Path):
         for c in cases:
             moving, quant = c
             drift = tuple(args.leo_drift) if moving else (0.0, 0.0)
-            scn = lambda p_sun: sc.Scenario(
+            scn = lambda p_sun, drift=drift: sc.Scenario(
                 freqs_hz=[f], positions=pos, noise_sigma=args.leo_sigma,
                 sources=[sc.Source(*SUN_LM, power=p_sun, name="sun"),
                          sc.Source(*args.leo_lm, power=p_leo, name="leo", drift=drift)])
@@ -497,7 +497,7 @@ def sweep_offpulse(args, out: Path):
                         src_lm = SUN_LM
                         gains = np.exp(1j * np.deg2rad(e) * rng.standard_normal(N))
 
-                    def scn(p_sun):
+                    def scn(p_sun, src_lm=src_lm, gains=gains):
                         return sc.Scenario(
                             freqs_hz=[freq], positions=pos, noise_sigma=NOISE_SIGMA, gains=gains,
                             sources=[sc.Source(*src_lm, power=p_sun, name="sun"),
