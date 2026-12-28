@@ -43,8 +43,9 @@ def fdm_start_bins(df_mhz: float = FFT_BIN_MHZ) -> list:
     """FFT bin of the first coefficient of each FDM chain, from charts_constants.CHAIN_BANDS.
 
     CHAIN_BANDS holds the (low, high) ADC frequency of every chain in MHz; the run of
-    chain i starts at bin round(low_i / df). With the October 2026 constants:
-    [1000, 1880, 2768, 3664, 4552, 5440, 6336, 7216].
+    chain i starts at bin round(low_i / df). With charts-constants >= 7643cad (1.0.0,
+    LSB-flipped chains 1-3 start one bin above a multiple of 8):
+    [1000, 1881, 2769, 3665, 4552, 5440, 6336, 7216].
     """
     from charts_constants import CHAIN_BANDS
 

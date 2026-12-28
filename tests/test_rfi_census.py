@@ -197,7 +197,7 @@ def test_fdm_start_bins_match_chain_bands():
     """Start bins from charts_constants.CHAIN_BANDS: 672-bin runs at the FDM plan offsets."""
     cc = pytest.importorskip("charts_constants")
     bins = rc.fdm_start_bins()
-    assert bins == [1000, 1880, 2768, 3664, 4552, 5440, 6336, 7216]
+    assert bins == [1000, 1881, 2769, 3665, 4552, 5440, 6336, 7216]
     assert all(round((hi - lo) / rc.FFT_BIN_MHZ) == 672 for lo, hi in cc.CHAIN_BANDS)
     offsets = [b - c * 1024 for c, b in enumerate(bins)]          # layout used by fengine_coeffs
     g = np.random.default_rng(7).integers(1, 900, size=(8, F))
@@ -220,7 +220,8 @@ def test_census_with_digital_gains(tmp_path):
         vis[a, a] = 1 + 0.01 * rng.standard_normal((F, T))   # flat calibrated output
     np.savez(tmp_path / "vis.npz", vis=vis, times=np.arange(T) * 10.24, freqs=freqs, ants=np.array([0, 5, 32]))
     g[1:4] = g[1:4, ::-1]                            # file holds the LO - IF chains reversed
-    np.save(tmp_path / "coeffs.npy", fengine_coeffs(np.rint(g).astype(np.int64), [1000, 856, 720, 592, 456, 320, 192, 48]))
+    offsets = [b - c * 1024 for c, b in enumerate(rc.fdm_start_bins())]
+    np.save(tmp_path / "coeffs.npy", fengine_coeffs(np.rint(g).astype(np.int64), offsets))
     base = [sys.executable, str(SCRIPT), "census", "--vis", str(tmp_path / "vis.npz"), "--no-variability"]
     r = subprocess.run(base + ["--out", str(tmp_path / "raw")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
