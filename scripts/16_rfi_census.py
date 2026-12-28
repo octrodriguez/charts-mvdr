@@ -50,12 +50,26 @@ CLASS_COLORS = {"clean": "white", "variable": "tab:purple", "intermittent": "tab
                 "persistent": "tab:red"}
 
 
-def extract_cube(groups, times, ants, n_freq, loader, stride=1, chunk=200, log=print):
+def estimate_cube_bytes(n_ant: int, n_freq: int, n_frames: int) -> int:
+    """Byte size of the pre-allocated complex64 cube (M, M, n_freq, n_frames)."""
+    return int(n_ant) * int(n_ant) * int(n_freq) * int(n_frames) * np.dtype(np.complex64).itemsize
+
+
+def extract_cube(groups, times, ants, n_freq, loader, stride=1, chunk=200, log=print,
+                 max_ram_gb: float | None = None):
     """Load every `stride`-th group with `loader(groups, ants, n_freq)` in chunks.
 
     loader returns (M, M, n_freq, len(groups)) complex. Returns (vis, times).
+    Raises MemoryError before allocation when max_ram_gb > 0 and the cube exceeds it.
     """
     sel = np.arange(0, len(groups), stride)
+    est_gb = estimate_cube_bytes(len(ants), n_freq, sel.size) / (1024 ** 3)
+    log(f"cube ({len(ants)}, {len(ants)}, {n_freq}, {sel.size}) complex64: ~{est_gb:.2f} GiB")
+    if max_ram_gb is not None and max_ram_gb > 0 and est_gb > max_ram_gb:
+        raise MemoryError(
+            f"estimated cube {est_gb:.2f} GiB exceeds --max-ram-gb {max_ram_gb:.2f} GiB "
+            "(increase --stride or narrow the time window)"
+        )
     out = np.zeros((len(ants), len(ants), n_freq, sel.size), dtype=np.complex64)
     t0 = time.time()
     for s in range(0, sel.size, chunk):
@@ -93,9 +107,14 @@ def cmd_extract(args) -> int:
     def loader(g, a, nf):
         return load_gpu_triangular_series(g, a, nf, args.num_antennas)
 
-    vis, tsel = extract_cube([groups[i] for i in idx], ts[idx], ants, len(freqs), loader,
-                             stride=args.stride, chunk=args.chunk,
-                             log=lambda m: print(m, flush=True))
+    try:
+        vis, tsel = extract_cube([groups[i] for i in idx], ts[idx], ants, len(freqs), loader,
+                                 stride=args.stride, chunk=args.chunk,
+                                 log=lambda m: print(m, flush=True),
+                                 max_ram_gb=args.max_ram_gb)
+    except MemoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     conv = real_io.loader_convention()
     np.savez(args.out, vis=vis, times=tsel, freqs=freqs, ants=np.array(ants),
@@ -275,6 +294,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--chunk", type=int, default=200, help="Frames per read chunk (progress line each).")
     e.add_argument("--time-start", default=None, help="Unix seconds or ISO UTC.")
     e.add_argument("--time-stop", default=None, help="Unix seconds or ISO UTC.")
+    e.add_argument("--max-ram-gb", type=float, default=16.0,
+                   help="Refuse to pre-allocate a cube larger than this many GiB (0 disables).")
     e.add_argument("--out", required=True, help="Output .npz.")
     c = sub.add_parser("census", help="Census from a cube saved by extract.")
     c.add_argument("--vis", required=True, help=".npz from extract.")

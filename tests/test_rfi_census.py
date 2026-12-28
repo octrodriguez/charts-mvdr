@@ -115,6 +115,24 @@ def test_extract_cube_stride_and_chunks():
     assert t.tolist() == [0, 40, 80, 120, 160, 200]
 
 
+def test_extract_cube_max_ram_guardrail():
+    mod = load_script()
+    msgs = []
+    calls = []
+
+    def loader(g, ants, nf):
+        calls.append(len(g))
+        return np.zeros((len(ants), len(ants), nf, len(g)), dtype=np.complex64)
+
+    with pytest.raises(MemoryError, match="--max-ram-gb"):
+        mod.extract_cube(list(range(10000)), np.arange(10000) * 10.0, list(range(64)), 672,
+                         loader, stride=1, log=msgs.append, max_ram_gb=16.0)
+    assert calls == [] and any("GiB" in m for m in msgs)
+    vis, _ = mod.extract_cube(list(range(4)), np.arange(4) * 10.0, [0, 1], 4, loader, stride=1,
+                              log=lambda m: None, max_ram_gb=0.0)
+    assert vis.shape == (2, 2, 4, 4) and calls == [4]
+
+
 def run_census(tmp_path, extra):
     vis, freqs = synthetic_cube()
     np.savez(tmp_path / "vis.npz", vis=vis, times=np.arange(T) * 10.24, freqs=freqs, ants=np.array([0, 4, 5]))
