@@ -12,6 +12,10 @@ Implements four building blocks validated on real CHARTS site data (corr_1212, c
     count K and to harmless sidereal sky drift).
   - coarse_projector: beam-independent coarse-channel matrix M = (F + L mu S)^-1 for online
     hot-reload in front of a direct static beamformer or an FFT beamformer.
+
+Inputs that cannot be used in a channel (no valid noise or SEFD, or no power) get the weight 0 there,
+and the channel is solved with the others: see usable_inputs. interp_sefd_freq gives a noise for the
+channels that a SEFD file leaves out.
 """
 from __future__ import annotations
 
@@ -37,6 +41,71 @@ def _check_beams(A: np.ndarray, F: np.ndarray) -> None:
     if A.ndim != 3 or A.shape[:2] != np.shape(F)[:2]:
         raise ValueError(f"A must have shape (chan, ant) or (chan, ant, beam) with (chan, ant) = "
                          f"{np.shape(F)[:2]}, got {A.shape}")
+
+
+def _input_groups(used: np.ndarray):
+    """Yield (channels, inputs) for each different set of used inputs; not for the empty set."""
+    patterns, group = np.unique(used, axis=0, return_inverse=True)
+    for i, pattern in enumerate(patterns):
+        if pattern.any():
+            yield np.flatnonzero(group.ravel() == i), np.flatnonzero(pattern)
+
+
+def _spread_weights(W: np.ndarray, inputs: np.ndarray, n_ant: int) -> np.ndarray:
+    """Weights (chan, len(inputs), beam) on n_ant inputs: 0 in the others, or NaN in all of them."""
+    out = np.zeros((W.shape[0], n_ant, W.shape[2]), dtype=np.complex128)
+    out[:, inputs] = W
+    return np.where(np.all(np.isfinite(W), axis=1, keepdims=True), out, np.nan)
+
+
+def usable_inputs(F: np.ndarray, noise: np.ndarray, dead_diag_frac: float | None = None) -> np.ndarray:
+    """Inputs that have a weight in each channel: bool (chan, ant).
+
+    An input is left out of a channel where its noise is not finite and > 0 (a SEFD file has 0 where
+    it has no value), or where its power F_ii is exactly 0. `dead_diag_frac` also leaves out inputs
+    that are almost dead: F_ii / noise_i below that fraction of the noise floor (median eigenvalue of
+    the whitened covariance). That needs more than half of the inputs healthy. An input with NaN in F
+    is not left out: the channel gives NaN, because the fault is before this step.
+    """
+    F, noise = np.asarray(F), np.asarray(noise, dtype=float)
+    if F.ndim != 3 or F.shape[1] != F.shape[2] or noise.shape != F.shape[:2]:
+        raise ValueError(f"need F (chan, ant, ant) and noise (chan, ant), got {F.shape} and {noise.shape}")
+    power = np.real(np.einsum("cii->ci", F))
+    used = np.isfinite(noise) & (noise > 0.0) & (power != 0.0)
+    if dead_diag_frac is None:
+        return used
+    if not 0.0 < dead_diag_frac < 1.0:
+        raise ValueError(f"dead_diag_frac must be in (0, 1) or None, got {dead_diag_frac}")
+    for ch, ant in list(_input_groups(used)):
+        s, C, _, _, mu, valid = _whiten_and_protect(F[np.ix_(ch, ant, ant)], noise[np.ix_(ch, ant)])
+        dead = valid[:, None] & (np.real(np.einsum("cii->ci", C)) < dead_diag_frac * mu[:, None])
+        used[np.ix_(ch, ant)] &= ~dead
+    return used
+
+
+def interp_sefd_freq(sefd: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """Fill the channels without a value (<= 0, NaN or Inf) of a SEFD or noise array (chan, ant).
+
+    Linear in log(SEFD) against frequency, for each input alone, from its channels with a value; the
+    ends keep the nearest value. Channels with a value do not change. An input without any value is
+    returned as it is, so usable_inputs leaves it out. sefd may be (chan,) too; freqs in any order.
+
+    The SEFD exporter writes 0 on purpose in channels with interference or without solved gains. The
+    interpolated value is the thermal noise expected there. It does not say that the channel is clean:
+    use it to whiten a spatial filter, not to give weight to those channels without one.
+    """
+    out = np.array(sefd, dtype=float)
+    freqs = np.asarray(freqs, dtype=float)
+    if out.ndim not in (1, 2) or freqs.shape != out.shape[:1] or not np.all(np.isfinite(freqs)):
+        raise ValueError(f"need sefd (chan,) or (chan, ant) and finite freqs (chan,), got {out.shape} and {freqs.shape}")
+    table = out[:, None] if out.ndim == 1 else out              # a view: filling it fills out
+    order = np.argsort(freqs, kind="stable")
+    for i in range(table.shape[1]):
+        good = np.isfinite(table[:, i]) & (table[:, i] > 0.0)
+        if good.any() and not good.all():
+            known = order[good[order]]
+            table[~good, i] = np.exp(np.interp(freqs[~good], freqs[known], np.log(table[known, i])))
+    return out
 
 
 def _whiten_and_protect(F: np.ndarray, noise: np.ndarray):
@@ -139,9 +208,14 @@ def _normalize_weights(X: np.ndarray, A: np.ndarray) -> np.ndarray:
         return np.where(ok, X / denom, np.nan)
 
 
-def white_noise_gain(W: np.ndarray, A: np.ndarray) -> np.ndarray:
-    """Standard element WNG = (||a||^2 ||w||^2) / |w^H a|^2, linear (>= 1), shape (chan, beam)."""
-    num = np.sum(np.abs(A) ** 2, axis=1) * np.sum(np.abs(W) ** 2, axis=1)
+def white_noise_gain(W: np.ndarray, A: np.ndarray, used: np.ndarray | None = None) -> np.ndarray:
+    """Standard element WNG = (||a||^2 ||w||^2) / |w^H a|^2, linear (>= 1), shape (chan, beam).
+
+    The reference is the DFT beam of every input of A. With `used` (chan, ant) it is the DFT beam of
+    those inputs only: without it, m of N inputs in use add 10 log10(N / m) dB.
+    """
+    a2 = np.abs(A) ** 2
+    num = np.sum(a2 if used is None else a2 * used[:, :, None], axis=1) * np.sum(np.abs(W) ** 2, axis=1)
     den = np.abs(np.sum(A.conj() * W, axis=1)) ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(den > 0.0, num / den, np.nan)
@@ -154,6 +228,7 @@ def mvdr_by_input(
     loading: float = 1.0,
     protect: np.ndarray | None = None,
     protect_rfi_ratio: float = 3.0,
+    dead_diag_frac: float | None = None,
 ) -> np.ndarray:
     """Noise-whitened MVDR weights w (chan, ant, beam) with w^H a = 1.
 
@@ -162,7 +237,7 @@ def mvdr_by_input(
     Generalized Sidelobe Canceller so protected sky sources do not self-null while off-beam
     RFI above `protect_rfi_ratio * mu` is still nulled (the limit of this protection is in
     `_protected_gsc_weights`). Returns NaN in singular channels, and in channels where `protect`
-    is not finite.
+    is not finite. Inputs without a valid noise or without power get the weight 0 (usable_inputs).
     """
     loading = _check_loading(loading)
     A_arr = np.asarray(A, dtype=np.complex128)
@@ -179,6 +254,14 @@ def mvdr_by_input(
                              f"got {protect.shape}")
         if not protect_rfi_ratio > 0.0:
             raise ValueError(f"protect_rfi_ratio must be > 0, got {protect_rfi_ratio}")
+    used = usable_inputs(F, noise, dead_diag_frac)
+    if not used.all():
+        F, noise, out = np.asarray(F), np.asarray(noise), np.full(A_arr.shape, np.nan, dtype=np.complex128)
+        for ch, ant in _input_groups(used):
+            W = mvdr_by_input(F[np.ix_(ch, ant, ant)], A_arr[np.ix_(ch, ant)], noise[np.ix_(ch, ant)], loading,
+                              None if protect is None else protect[np.ix_(ch, ant)], protect_rfi_ratio)
+            out[ch] = _spread_weights(W, ant, A_arr.shape[1])
+        return out[:, :, 0] if squeeze else out
     s, C, ev, U, mu, valid = _whiten_and_protect(F, noise)
     out = np.full(A_arr.shape, np.nan, dtype=np.complex128)
     if protect is not None:
@@ -204,14 +287,26 @@ def coarse_projector(
     noise: np.ndarray,
     loading: float = 1.0,
     unit_clean: bool = True,
+    dead_diag_frac: float | None = None,
 ) -> np.ndarray:
     """Beam-independent coarse-channel matrix M (chan, ant, ant) for online hot-reload.
 
     M = (F + loading * mu * S)^-1, optionally scaled by (1 + loading) * median(noise) when
     unit_clean=True so clean equal-noise channels approach the identity matrix. Applying
-    w_b = M a_b / (a_b^H M a_b) reproduces mvdr_by_input for every beam simultaneously.
+    w_b = M a_b / (a_b^H M a_b) reproduces mvdr_by_input for every beam simultaneously. The rows and
+    columns of the inputs that are left out (usable_inputs) are 0.
     """
     loading = _check_loading(loading)
+    used = usable_inputs(F, noise, dead_diag_frac)
+    if not used.all():
+        F, noise = np.asarray(F), np.asarray(noise)
+        M = np.full(F.shape, np.nan, dtype=np.complex128)
+        for ch, ant in _input_groups(used):
+            sub = coarse_projector(F[np.ix_(ch, ant, ant)], noise[np.ix_(ch, ant)], loading, unit_clean)
+            full = np.zeros((ch.size,) + F.shape[1:], dtype=np.complex128)
+            full[np.ix_(np.arange(ch.size), ant, ant)] = sub
+            M[ch] = np.where(np.all(np.isfinite(sub), axis=(1, 2), keepdims=True), full, np.nan)
+        return M
     s, _, ev, U, mu, valid = _whiten_and_protect(F, noise)
     n_chan, n_ant = s.shape
     M = np.full((n_chan, n_ant, n_ant), np.nan, dtype=np.complex128)
@@ -238,6 +333,7 @@ class AdaptiveWngResult:
     rfi_ratio: np.ndarray     # (chan,) float64 lambda_max / mu per channel
     blank_mask: np.ndarray    # (chan, beam) bool True where RFI hits main/grating lobe
     cap_total_met: np.ndarray  # (chan, beam) bool: finite weights within cap_total_db (or no cap set)
+    used: np.ndarray          # (chan, ant) bool: inputs with a weight (usable_inputs)
 
 
 def adaptive_wng_mvdr(
@@ -251,6 +347,7 @@ def adaptive_wng_mvdr(
     l_min: float = 0.05,
     l_max: float = 100.0,
     n_iter: int = 24,
+    dead_diag_frac: float | None = None,
 ) -> AdaptiveWngResult:
     """Noise-whitened MVDR with Cox-Zeskind-Owen adaptive loading and main-lobe collision mask.
 
@@ -261,7 +358,8 @@ def adaptive_wng_mvdr(
     unequal. Where that WNG is not below cap_total_db, no loading meets the cap, so only
     cap_excess_db applies there and `cap_total_met` is False.
     Also flags `(rfi_ratio >= rfi_ratio_min) & (rho2 >= blank_rho2)` in `blank_mask` where an
-    interferer collides with the beam main lobe or a grating lobe.
+    interferer collides with the beam main lobe or a grating lobe. Inputs without a valid noise or
+    without power get the weight 0, and the WNG is that of the others (`used` in the result).
     """
     for name, cap in (("cap_excess_db", cap_excess_db), ("cap_total_db", cap_total_db)):
         if cap is not None and not float(cap) >= 0.0:
@@ -273,18 +371,28 @@ def adaptive_wng_mvdr(
         A_arr = A_arr[:, :, None]
     _check_beams(A_arr, F)
     n_chan, _, n_beam = A_arr.shape
-
-    s, _, ev, U, mu, valid = _whiten_and_protect(F, noise)
-    valid &= positive_definite(ev, float(l_min) * mu)
     weights = np.full(A_arr.shape, np.nan, dtype=np.complex128)
     L_out = np.full((n_chan, n_beam), np.nan, dtype=float)
     rho2_out = np.full((n_chan, n_beam), np.nan, dtype=float)
     rfi_ratio = np.full(n_chan, np.nan, dtype=float)
     blank_mask = np.zeros((n_chan, n_beam), dtype=bool)
     cap_total_met = np.zeros((n_chan, n_beam), dtype=bool)
+    used = usable_inputs(F, noise, dead_diag_frac)
+    result = AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask, cap_total_met, used)
+    if not used.all():
+        F, noise = np.asarray(F), np.asarray(noise)
+        for ch, ant in _input_groups(used):
+            part = adaptive_wng_mvdr(F[np.ix_(ch, ant, ant)], A_arr[np.ix_(ch, ant)], noise[np.ix_(ch, ant)],
+                                     cap_excess_db, cap_total_db, blank_rho2, rfi_ratio_min, l_min, l_max, n_iter)
+            weights[ch] = _spread_weights(part.weights, ant, A_arr.shape[1])
+            for name in ("loading", "rho2", "rfi_ratio", "blank_mask", "cap_total_met"):
+                getattr(result, name)[ch] = getattr(part, name)
+        return result
 
+    s, _, ev, U, mu, valid = _whiten_and_protect(F, noise)
+    valid &= positive_definite(ev, float(l_min) * mu)
     if not np.any(valid):
-        return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask, cap_total_met)
+        return result
 
     ev_v = np.maximum(ev[valid], 0.0)
     U_v = U[valid]
@@ -367,7 +475,7 @@ def adaptive_wng_mvdr(
     L_out[valid] = L_v
     wng = white_noise_gain(W_v, A_v)
     cap_total_met[valid] = np.isfinite(wng) & (cap_total_db is None or wng <= cap_tot * (1.0 + 1e-9))
-    return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask, cap_total_met)
+    return result
 
 
 class OperationalChangeTracker:

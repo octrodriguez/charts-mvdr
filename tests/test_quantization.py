@@ -40,3 +40,36 @@ def test_gain_monotonic_and_limits():
 def test_check_saturation_grades_by_loss(sigma, expected):
     res = check_saturation(gaussian_frame(sigma))
     assert res.status == expected, res.note
+
+
+def test_fp16_weights_scale_and_rounding():
+    """Scale 2^k: the smallest with s^2 >= max |w|^2. An exact power of 4 keeps s = |w|."""
+    w = np.array([[4.0, 1.0], [4.1, 1.0], [0.0, 0.0], [3 + 4j, 1.0]])
+    out, st = q.quantize_fp16_pow2(w)
+    np.testing.assert_allclose(out, w, rtol=2.0**-11)
+    assert st["zero_beam_channels"] == 1 and st["flushed"] == 0 and st["max_rel"] < 2.0**-11
+    # scale 2 for a largest weight of 1.5, so the steps near 1 are 2^-10: half a step goes to the even one
+    tie = 1 + 2.0**-11
+    assert q.quantize_fp16_pow2(np.array([1.5, tie]))[0][1] == 1.0
+    assert q.quantize_fp16_pow2(np.array([1.5, tie + 2.0**-12]))[0][1] == 1 + 2.0**-10
+
+
+def test_fp16_weights_small_components():
+    """After the scale: subnormal below 2^-14, and 0 at or below 2^-25."""
+    out, st = q.quantize_fp16_pow2(np.array([1.0, 2.0**-15, 2.0**-25, 2.0**-24 * 1j]))
+    np.testing.assert_array_equal(out, [1.0, 2.0**-15, 0.0, 2.0**-24 * 1j])
+    assert st["subnormal"] == 2 and st["flushed"] == 1
+
+
+def test_fp16_weights_axis_and_errors():
+    rng = np.random.default_rng(1)
+    w = rng.standard_normal((3, 5, 2)) + 1j * rng.standard_normal((3, 5, 2))
+    np.testing.assert_array_equal(q.quantize_fp16_pow2(w, axis=1)[0],
+                                  np.swapaxes(q.quantize_fp16_pow2(np.swapaxes(w, 1, 2))[0], 1, 2))
+    big = 2.0**60                                               # every beam and channel has its own scale
+    np.testing.assert_array_equal(q.quantize_fp16_pow2(w * big)[0], q.quantize_fp16_pow2(w)[0] * big)
+    for bad in (np.nan, np.inf):
+        with pytest.raises(ValueError):
+            q.quantize_fp16_pow2(np.array([1.0, bad]))
+    with pytest.raises(ValueError):
+        q.quantize_fp16_pow2(np.array([3e38 + 3e38j]))

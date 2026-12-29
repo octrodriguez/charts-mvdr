@@ -34,13 +34,13 @@ def test_mvdr_by_input_clean_equals_inverse_noise():
     assert np.allclose(np.sum(A.conj() * W, axis=1), 1.0, atol=1e-12)
 
 
-def test_mvdr_by_input_singular_and_zero_noise_return_nan():
+def test_mvdr_by_input_channel_without_power_or_noise_returns_nan():
     pos, freqs, noise = _demo_geometry(n_chan=4, n_ant=6)
     A = np.stack([steering_vectors([0.0], [0.0], f, pos[:, 0], pos[:, 1]).conj().T for f in freqs])
     F = np.array([np.diag(noise[c]) for c in range(len(freqs))], dtype=np.complex128)
     F[1] = 0.0
     noise_bad = noise.copy()
-    noise_bad[2, 3] = 0.0
+    noise_bad[2] = 0.0                                          # a channel that the SEFD file leaves out
 
     W = ad.mvdr_by_input(F, A, noise_bad, loading=1.0)
     assert np.isfinite(W[0]).all() and np.isfinite(W[3]).all()
@@ -298,3 +298,113 @@ def test_tracker_checks_its_arguments():
     trk.update(np.eye(4)[None])
     with pytest.raises(ValueError):
         trk.update(np.eye(5)[None])
+
+
+def _scene_with_beams(n_chan=6, n_beam=4):
+    pos, freqs, noise = _demo_geometry(n_chan=n_chan)
+    _, F = _sources(freqs, pos, noise, [(0.45, -0.35, 25.0), (-0.38, 0.13, 0.5)])
+    looks = np.random.default_rng(2).uniform(-0.5, 0.5, (n_beam, 2))
+    A = np.stack([_sources(freqs, pos, noise, [(l, m, 0.0)])[0][0] for l, m in looks], axis=2)
+    return F, A, noise
+
+
+def _solvers(A):
+    kw = dict(cap_excess_db=1.0, cap_total_db=2.5)
+    return {
+        "mvdr": lambda F, A, n: ad.mvdr_by_input(F, A, n),
+        "protect": lambda F, A, n: ad.mvdr_by_input(F, A, n, protect=A[:, :, :1]),
+        "adaptive": lambda F, A, n: ad.adaptive_wng_mvdr(F, A, n, **kw).weights,
+        "projector": lambda F, A, n: ad.coarse_projector(F, n) @ A,
+    }
+
+
+@pytest.mark.parametrize("name", ["mvdr", "protect", "adaptive", "projector"])
+@pytest.mark.parametrize("fault", ["no SEFD", "NaN SEFD", "no power", "no SEFD and NaN data"])
+def test_input_left_out_equals_the_array_without_it(name, fault):
+    """Weight 0 in the input, and in the others the weights of the array that does not have it. The
+    channels where the input is good do not change by a single bit."""
+    F, A, noise = _scene_with_beams()
+    solve = _solvers(A)[name]
+    whole = solve(F, A, noise)
+    G, n = F.copy(), noise.copy()
+    bad, i, rest = [1, 4], 3, [k for k in range(11) if k != 3]
+    if fault == "no power":
+        G[bad, i] = G[bad, :, i] = 0.0
+    else:
+        n[bad, i] = 0.0 if fault.startswith("no SEFD") else np.nan
+    if fault.endswith("NaN data"):
+        G[bad, i] = G[bad, :, i] = np.nan
+    W = solve(G, A, n)
+    np.testing.assert_array_equal(W[[0, 2, 3, 5]], whole[[0, 2, 3, 5]])
+    assert np.all(W[bad, i] == 0.0)
+    without = solve(F[np.ix_(bad, rest, rest)], A[np.ix_(bad, rest)], noise[np.ix_(bad, rest)])
+    np.testing.assert_allclose(W[np.ix_(bad, rest)], without, rtol=1e-12)
+
+
+def test_scores_do_not_change_when_an_input_is_left_out():
+    """The report of a beam (WNG, overlap, loading, flags) is that of the inputs in use."""
+    F, A, noise = _scene_with_beams()
+    n, rest = noise.copy(), [k for k in range(11) if k != 3]
+    n[:, 3] = 0.0
+    kw = dict(cap_excess_db=1.0, cap_total_db=2.5)
+    r = ad.adaptive_wng_mvdr(F, A, n, **kw)
+    ref = ad.adaptive_wng_mvdr(F[np.ix_(range(6), rest, rest)], A[:, rest], noise[:, rest], **kw)
+    for name in ("loading", "rho2", "rfi_ratio"):
+        np.testing.assert_allclose(getattr(r, name), getattr(ref, name), rtol=1e-12)
+    np.testing.assert_array_equal(r.blank_mask, ref.blank_mask)
+    np.testing.assert_array_equal(r.cap_total_met, ref.cap_total_met)
+    assert r.used.sum(axis=1).tolist() == 6 * [10] and not r.used[:, 3].any()
+    wng = ad.white_noise_gain(ref.weights, A[:, rest])
+    np.testing.assert_allclose(ad.white_noise_gain(r.weights, A, r.used), wng, rtol=1e-12)
+    np.testing.assert_allclose(ad.white_noise_gain(r.weights, A), wng * 11 / 10, rtol=1e-12)
+
+
+def test_almost_dead_input_needs_the_threshold():
+    """Input 0 falls 30 dB. Without the threshold it looks very quiet and gets a large weight. A
+    healthy noisy input next to strong interference is never taken for a dead one."""
+    F, A, noise = _scene_with_beams()
+    g = np.ones(11)
+    g[0] = 10 ** (-30 / 20)
+    G = g[:, None] * F * g
+    share = [np.max(np.abs(W[:, 0]) / np.abs(W).sum(axis=1)) for W in
+             (ad.mvdr_by_input(F, A, noise), ad.mvdr_by_input(G, A, noise), ad.mvdr_by_input(G, A, noise, dead_diag_frac=0.1))]
+    assert share[1] > 1.5 * 1 / 11 and share[2] == 0.0
+    assert ad.usable_inputs(G, noise, 0.1).sum(axis=1).tolist() == 6 * [10]
+    noisy = noise.copy()
+    noisy[:, 7] = 30.0
+    strong = F + 1e4 * np.einsum("ci,cj->cij", A[:, :, 1], A[:, :, 1].conj())
+    strong[:, 7, 7] += noisy[:, 7] - noise[:, 7]
+    assert ad.usable_inputs(strong, noisy, 0.1).all()
+    for bad in (0.0, 1.0, np.nan):
+        with pytest.raises(ValueError):
+            ad.usable_inputs(F, noise, bad)
+
+
+def test_nan_in_a_used_input_gives_nan_in_every_input():
+    F, A, noise = _scene_with_beams()
+    noise[2, 5] = 0.0
+    F[2, 3, 3] = np.nan
+    r = ad.adaptive_wng_mvdr(F, A, noise)
+    for W in (ad.mvdr_by_input(F, A, noise), r.weights, ad.coarse_projector(F, noise)):
+        assert np.isnan(W[2]).all() and np.isfinite(W[[0, 1, 3, 4, 5]]).all()
+    assert not r.blank_mask[2].any() and not r.cap_total_met[2].any()
+
+
+def test_interp_sefd_freq():
+    f = np.array([300.0, 310.0, 320.0, 330.0, 340.0])
+    sefd = np.array([[0.0, 2.0, 0.0, 5.0], [1.0, np.nan, 0.0, 5.0], [0.0, -1.0, 0.0, 5.0],
+                     [4.0, np.inf, 0.0, 5.0], [0.0, 32.0, 0.0, 5.0]])
+    before = sefd.copy()
+    out = ad.interp_sefd_freq(sefd, f)
+    np.testing.assert_array_equal(sefd, before)                 # the argument does not change
+    np.testing.assert_allclose(out[:, 0], [1, 1, 2, 4, 4])      # straight line in log, ends kept
+    np.testing.assert_allclose(out[:, 1], [2, 4, 8, 16, 32])
+    np.testing.assert_array_equal(out[:, 2], 0.0)               # no value at all: still left out
+    np.testing.assert_array_equal(out[:, 3], 5.0)
+    p = [3, 0, 4, 2, 1]                                         # any order of the channels
+    np.testing.assert_allclose(ad.interp_sefd_freq(sefd[p], f[p]), out[p])
+    np.testing.assert_allclose(ad.interp_sefd_freq(sefd[:, 0], f), out[:, 0])
+    np.testing.assert_allclose(ad.interp_sefd_freq([0.0, 3.0], [1.0, 2.0]), 3.0)
+    for args in ((sefd, f[:4]), (sefd, np.full(5, np.nan)), (sefd[None], f)):
+        with pytest.raises(ValueError):
+            ad.interp_sefd_freq(*args)

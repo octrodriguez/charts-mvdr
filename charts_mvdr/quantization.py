@@ -11,6 +11,9 @@ so its power in the cross-correlations is scaled by g^2. sigma is estimated from
 the fraction of components at the rails, f_rail = erfc(6.5 / (sqrt(2) sigma)),
 when saturation is measurable, and from the output standard deviation otherwise.
 Accuracy of the predicted g^2 against simulations: about 0.03.
+
+quantize_fp16_pow2 is the other quantization of the chain: the half precision of the beam weights
+in the Kotekan static beamformer.
 """
 
 from __future__ import annotations
@@ -52,3 +55,41 @@ def bussgang_gain2(sigma_in):
 def loss_db(gain2):
     """Signal power loss in dB (positive number) for a power gain g^2."""
     return -10.0 * np.log10(np.maximum(np.asarray(gain2, dtype=float), 1e-30))
+
+
+def quantize_fp16_pow2(weights, axis: int = -1):
+    """Beam weights after the half precision of cudaChartsBeamformer (Kotekan #91).
+
+    Same rule as its convert_weights_fp16: for each beam and channel, the scale is s = 2^k with the
+    smallest k that gives s^2 >= max |w|^2 over the inputs, and the stored value is fp16(w / s), to the
+    nearest even. weights: complex, with the inputs along `axis`.
+
+    Returns (s * fp16(w / s) as complex128, stats). stats has max_rel and rms_rel (error over the
+    largest |w| of the beam and channel), subnormal and flushed (number of real components) and
+    zero_beam_channels. As in Kotekan, weights with NaN or Inf raise ValueError: give the channels
+    without a solution the weight 0 before.
+    """
+    w = np.moveaxis(np.asarray(weights), axis, -1).astype(np.complex64)
+    parts = np.stack([w.real, w.imag], axis=-1)                               # float32, (..., input, 2)
+    if not np.all(np.isfinite(parts)):
+        raise ValueError("weights must be finite")
+    max_sq = np.max(np.sum(parts.astype(np.float64) ** 2, axis=-1), axis=-1)
+    some = max_sq > 0.0
+    m, e = np.frexp(max_sq)
+    k = np.where(some, np.where(m == 0.5, e // 2, (e + 1) // 2), 0)
+    if np.any(some & ((k < -126) | (k > 127))):
+        raise ValueError("weight magnitude outside the float32 normal range of the fp16 scale")
+    k = k[..., None, None]
+    scaled = parts * np.ldexp(np.float32(1.0), -k)                            # exact: a power of 2
+    half = scaled.astype(np.float16)
+    back = half.astype(np.float64) * np.ldexp(1.0, k)
+    rel = np.sqrt(np.sum((back - parts) ** 2, axis=-1))[some] / np.sqrt(max_sq[some])[:, None]
+    flushed = (scaled != 0.0) & (half == 0.0)
+    stats = {
+        "max_rel": float(rel.max(initial=0.0)),
+        "rms_rel": float(np.sqrt(np.mean(rel**2))) if rel.size else 0.0,
+        "subnormal": int(np.sum((half != 0.0) & (np.abs(half) < 2.0**-14))),
+        "flushed": int(flushed.sum()),
+        "zero_beam_channels": int(np.sum(~some)),
+    }
+    return np.moveaxis(back[..., 0] + 1j * back[..., 1], -1, axis), stats
