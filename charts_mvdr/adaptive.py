@@ -26,10 +26,25 @@ def _hermitian(M: np.ndarray) -> np.ndarray:
     return 0.5 * (M + np.conj(np.swapaxes(M, -1, -2)))
 
 
+def _check_loading(loading: float) -> float:
+    loading = float(loading)
+    if not (np.isfinite(loading) and loading >= 0.0):
+        raise ValueError(f"loading must be finite and >= 0, got {loading}")
+    return loading
+
+
+def _check_beams(A: np.ndarray, F: np.ndarray) -> None:
+    if A.ndim != 3 or A.shape[:2] != np.shape(F)[:2]:
+        raise ValueError(f"A must have shape (chan, ant) or (chan, ant, beam) with (chan, ant) = "
+                         f"{np.shape(F)[:2]}, got {A.shape}")
+
+
 def _whiten_and_protect(F: np.ndarray, noise: np.ndarray):
     """Return (s, C, ev, U, mu, valid_ch) for F (C, N, N) and noise (C, N)."""
     F = np.asarray(F, dtype=np.complex128)
     noise = np.asarray(noise, dtype=float)
+    if F.ndim != 3 or F.shape[1] != F.shape[2] or F.shape[1] == 0:
+        raise ValueError(f"F must have shape (chan, ant, ant), got {F.shape}")
     n_chan, n_ant, _ = F.shape
     if noise.shape != (n_chan, n_ant):
         raise ValueError(f"noise must have shape ({n_chan}, {n_ant}), got {noise.shape}")
@@ -72,16 +87,16 @@ def _protected_gsc_weights(
 
     For each channel, builds the orthogonal complement P_perp of the whitened protected
     steering subspace, extracts interference modes of P_perp C P_perp above
-    `protect_rfi_ratio * mu` (so protected sky sources and their small steering errors
-    never enter the canceller), and cancels off-beam RFI via loaded GSC from the 1/noise
+    `protect_rfi_ratio * mu`, and cancels off-beam RFI via loaded GSC from the 1/noise
     quiescent beam.
+
+    Limit of the protection: a steering error leaves part of the source outside the protected
+    subspace. With equal noise, N antennas, power per antenna SNR (over the noise) and phase
+    errors of sigma rad, that part has an eigenvalue of about 1 + N SNR sigma^2 (times mu). Above
+    `protect_rfi_ratio` it counts as interference and the source is nulled as without protection.
     """
     n_chan, n_ant, n_beam = A.shape
-    P_in = np.asarray(protect, dtype=np.complex128)
-    if P_in.ndim == 2:
-        P_in = P_in[:, :, None]
-    if P_in.shape[:2] != (n_chan, n_ant):
-        raise ValueError(f"protect must have shape ({n_chan}, {n_ant}, P), got {P_in.shape}")
+    P_in = protect
 
     out = np.full((n_chan, n_ant, n_beam), np.nan, dtype=np.complex128)
     eye = np.eye(n_ant, dtype=np.complex128)
@@ -94,14 +109,12 @@ def _protected_gsc_weights(
         w0 = np.where(dn2 > 0.0, d_tilde / dn2, np.nan)
 
         Sp = s[ci, :, None] * P_in[ci]
-        Q, R_qr = np.linalg.qr(Sp, mode="reduced")
-        diag_r = np.abs(np.diag(R_qr))
-        keep = diag_r > 1e-10 * np.max(diag_r, initial=0.0)
-        if np.any(keep):
-            Q = Q[:, keep]
-            P_perp = eye - Q @ Q.conj().T
-        else:
-            P_perp = eye
+        if not np.all(np.isfinite(Sp)):
+            continue
+        # SVD, not QR without pivoting: a zero or repeated column must not hide the others
+        Q, sv, _ = np.linalg.svd(Sp, full_matrices=False)
+        Q = Q[:, sv > 1e-10 * np.max(sv, initial=0.0)]
+        P_perp = eye - Q @ Q.conj().T
 
         C_perp = _hermitian(P_perp @ C[ci] @ P_perp)
         ev_p, U_p = np.linalg.eigh(C_perp)
@@ -147,23 +160,35 @@ def mvdr_by_input(
     Equivalent to w proportional to (F + loading * mu * S)^-1 d, where S = diag(noise) and
     mu = median(eig(S^-1/2 F S^-1/2)). When `protect` is given, uses a subspace-restricted
     Generalized Sidelobe Canceller so protected sky sources do not self-null while off-beam
-    RFI above `protect_rfi_ratio * mu` is still nulled. Returns NaN in singular channels.
+    RFI above `protect_rfi_ratio * mu` is still nulled (the limit of this protection is in
+    `_protected_gsc_weights`). Returns NaN in singular channels, and in channels where `protect`
+    is not finite.
     """
+    loading = _check_loading(loading)
     A_arr = np.asarray(A, dtype=np.complex128)
     squeeze = A_arr.ndim == 2
     if squeeze:
         A_arr = A_arr[:, :, None]
+    _check_beams(A_arr, F)
+    if protect is not None:
+        protect = np.asarray(protect, dtype=np.complex128)
+        if protect.ndim == 2:
+            protect = protect[:, :, None]
+        if protect.ndim != 3 or protect.shape[:2] != A_arr.shape[:2]:
+            raise ValueError(f"protect must have shape {A_arr.shape[:2]} or {A_arr.shape[:2]} + (P,), "
+                             f"got {protect.shape}")
+        if not protect_rfi_ratio > 0.0:
+            raise ValueError(f"protect_rfi_ratio must be > 0, got {protect_rfi_ratio}")
     s, C, ev, U, mu, valid = _whiten_and_protect(F, noise)
     out = np.full(A_arr.shape, np.nan, dtype=np.complex128)
     if protect is not None:
         if np.any(valid):
             out[valid] = _protected_gsc_weights(
-                C[valid], A_arr[valid], s[valid], mu[valid],
-                np.asarray(protect)[valid], loading=loading,
+                C[valid], A_arr[valid], s[valid], mu[valid], protect[valid], loading=loading,
                 protect_rfi_ratio=protect_rfi_ratio,
             )
         return out[:, :, 0] if squeeze else out
-    delta = float(loading) * mu
+    delta = loading * mu
     ok = valid & positive_definite(ev, delta)
     if np.any(ok):
         d_tilde = s[ok, :, None] * A_arr[ok]
@@ -186,17 +211,18 @@ def coarse_projector(
     unit_clean=True so clean equal-noise channels approach the identity matrix. Applying
     w_b = M a_b / (a_b^H M a_b) reproduces mvdr_by_input for every beam simultaneously.
     """
+    loading = _check_loading(loading)
     s, _, ev, U, mu, valid = _whiten_and_protect(F, noise)
-    n_chan, n_ant, _ = F.shape
+    n_chan, n_ant = s.shape
     M = np.full((n_chan, n_ant, n_ant), np.nan, dtype=np.complex128)
-    delta = float(loading) * mu
+    delta = loading * mu
     ok = valid & positive_definite(ev, delta)
     if np.any(ok):
         inv_lam = 1.0 / (ev[ok] + delta[ok, None])
         C_inv = (U[ok] * inv_lam[:, None, :]) @ np.conj(np.swapaxes(U[ok], -1, -2))
         Mv = s[ok, :, None] * C_inv * s[ok, None, :]
         if unit_clean:
-            scale = (1.0 + float(loading)) * np.median(noise[ok], axis=1)
+            scale = (1.0 + loading) * np.median(np.asarray(noise, dtype=float)[ok], axis=1)
             Mv = Mv * scale[:, None, None]
         M[ok] = _hermitian(Mv)
     return M
@@ -211,6 +237,7 @@ class AdaptiveWngResult:
     rho2: np.ndarray          # (chan, beam) float64 overlap with dominant whitened eigenmode
     rfi_ratio: np.ndarray     # (chan,) float64 lambda_max / mu per channel
     blank_mask: np.ndarray    # (chan, beam) bool True where RFI hits main/grating lobe
+    cap_total_met: np.ndarray  # (chan, beam) bool: finite weights within cap_total_db (or no cap set)
 
 
 def adaptive_wng_mvdr(
@@ -218,7 +245,7 @@ def adaptive_wng_mvdr(
     A: np.ndarray,
     noise: np.ndarray,
     cap_excess_db: float | None = 1.0,
-    cap_total_db: float | None = 3.0,
+    cap_total_db: float | None = None,
     blank_rho2: float | None = 0.5,
     rfi_ratio_min: float = 3.0,
     l_min: float = 0.05,
@@ -229,24 +256,35 @@ def adaptive_wng_mvdr(
 
     Chooses the smallest loading L >= l_min per (channel, beam) satisfying:
       - excess noise penalty WNG_S(L) <= 10^(cap_excess_db / 10) (exact log-bisection), and
-      - standard element WNG(L) <= 10^(cap_total_db / 10) when cap_total_db is set.
+      - standard element WNG(L) <= 10^(cap_total_db / 10) when cap_total_db is set and can be met.
+    The weights by the noise alone (L -> infinity) already have a WNG above 0 dB when the inputs are
+    unequal. Where that WNG is not below cap_total_db, no loading meets the cap, so only
+    cap_excess_db applies there and `cap_total_met` is False.
     Also flags `(rfi_ratio >= rfi_ratio_min) & (rho2 >= blank_rho2)` in `blank_mask` where an
     interferer collides with the beam main lobe or a grating lobe.
     """
+    for name, cap in (("cap_excess_db", cap_excess_db), ("cap_total_db", cap_total_db)):
+        if cap is not None and not float(cap) >= 0.0:
+            raise ValueError(f"{name} must be >= 0 or None, got {cap}")
+    if not (0.0 < l_min <= l_max) or n_iter < 1:
+        raise ValueError(f"need 0 < l_min <= l_max and n_iter >= 1, got {l_min}, {l_max}, {n_iter}")
     A_arr = np.asarray(A, dtype=np.complex128)
     if A_arr.ndim == 2:
         A_arr = A_arr[:, :, None]
+    _check_beams(A_arr, F)
     n_chan, _, n_beam = A_arr.shape
 
     s, _, ev, U, mu, valid = _whiten_and_protect(F, noise)
+    valid &= positive_definite(ev, float(l_min) * mu)
     weights = np.full(A_arr.shape, np.nan, dtype=np.complex128)
     L_out = np.full((n_chan, n_beam), np.nan, dtype=float)
     rho2_out = np.full((n_chan, n_beam), np.nan, dtype=float)
     rfi_ratio = np.full(n_chan, np.nan, dtype=float)
     blank_mask = np.zeros((n_chan, n_beam), dtype=bool)
+    cap_total_met = np.zeros((n_chan, n_beam), dtype=bool)
 
     if not np.any(valid):
-        return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask)
+        return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask, cap_total_met)
 
     ev_v = np.maximum(ev[valid], 0.0)
     U_v = U[valid]
@@ -305,13 +343,15 @@ def adaptive_wng_mvdr(
     if cap_total_db is not None:
         cap_tot = 10.0 ** (float(cap_total_db) / 10.0)
         w0 = white_noise_gain(W_v, A_v)
-        bad = np.isfinite(w0) & (w0 > cap_tot)
+        w_noise = white_noise_gain((s_v ** 2)[:, :, None] * A_v, A_v)   # limit of a large loading
+        bad = np.isfinite(w0) & (w0 > cap_tot) & (w_noise < cap_tot)
         if np.any(bad):
             ch_idx = np.flatnonzero(np.any(bad, axis=1))
-            grid = np.geomspace(l_min, float(np.max(l_hi[ch_idx])), 40)
-            best_L = L_v[ch_idx].copy()
-            for lg in grid:
-                cand_L = np.maximum(L_v[ch_idx], lg)
+            # 40 steps from L to l_hi of each (channel, beam), so that no channel depends on the others
+            L_c, hi_c = L_v[ch_idx], l_hi[ch_idx]
+            best_L = L_c.copy()
+            for u in np.linspace(0.0, 1.0, 40)[1:]:
+                cand_L = L_c * (hi_c / L_c) ** u
                 delta = (cand_L * mu_v[ch_idx, None])[:, None, :]
                 y = v[ch_idx] / (ev_v[ch_idx, :, None] + delta)
                 Xc = s_v[ch_idx, :, None] * np.einsum("cij,cjb->cib", U_v[ch_idx], y)
@@ -325,7 +365,9 @@ def adaptive_wng_mvdr(
 
     weights[valid] = W_v
     L_out[valid] = L_v
-    return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask)
+    wng = white_noise_gain(W_v, A_v)
+    cap_total_met[valid] = np.isfinite(wng) & (cap_total_db is None or wng <= cap_tot * (1.0 + 1e-9))
+    return AdaptiveWngResult(weights, L_out, rho2_out, rfi_ratio, blank_mask, cap_total_met)
 
 
 class OperationalChangeTracker:
@@ -338,6 +380,11 @@ class OperationalChangeTracker:
          (requires passing the current weights W of shape (C, N, B)), OR
       2. RFI-gated dominant-subspace rotation: sin^2(theta) = 1 - |u1_new^H u1_old|^2 > angle_thresh
          in channels where lambda_max / mu > rfi_ratio_min (clean channels never trigger).
+
+    A channel with NaN or Inf, or without power in any input, has no data in that frame: it keeps
+    its state and is not a reset. `stale_frames` (C,) counts the frames since the last one with
+    data, so that the caller can see an old state. A channel without data so far has a NaN state,
+    and starts at its first frame with data.
     """
 
     def __init__(
@@ -351,6 +398,10 @@ class OperationalChangeTracker:
     ) -> None:
         if not (0.0 < alpha <= 1.0):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
+        if excess_db is not None and not excess_db >= 0.0:
+            raise ValueError(f"excess_db must be >= 0 or None, got {excess_db}")
+        if angle_thresh is not None and not 0.0 <= angle_thresh <= 1.0:
+            raise ValueError(f"angle_thresh must be in [0, 1] or None, got {angle_thresh}")
         self.alpha = float(alpha)
         self.excess_lin = None if excess_db is None else 10.0 ** (float(excess_db) / 10.0)
         self.angle_thresh = None if angle_thresh is None else float(angle_thresh)
@@ -358,18 +409,38 @@ class OperationalChangeTracker:
         self.rfi_gate_excess = bool(rfi_gate_excess)
         self.noise = None if noise is None else np.asarray(noise, dtype=float)
         self.state: np.ndarray | None = None
+        self.stale_frames: np.ndarray | None = None
         self._u1_state: np.ndarray | None = None
 
     def _dominant_mode(self, R: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (u1 (C, N), rfi_ratio (C,)) in whitened coordinates if noise is given."""
-        C_mat = _hermitian(R)
+        """Return (u1 (C, N), rfi_ratio (C,)) in whitened coordinates if noise is given.
+
+        Inputs without power or without a valid noise do not count for the noise floor mu. A
+        channel with NaN or Inf gives zeros.
+        """
+        n_chan, n_ant = R.shape[:2]
+        u1, ratio = np.zeros((n_chan, n_ant), dtype=np.complex128), np.zeros(n_chan)
+        ok = np.all(np.isfinite(R.reshape(n_chan, -1)), axis=1)
+        if not np.any(ok):
+            return u1, ratio
+        C_mat = _hermitian(R[ok])
+        live = np.real(np.einsum("cii->ci", C_mat)) > 0.0
         if self.noise is not None:
-            s = np.where(self.noise > 0.0, 1.0 / np.sqrt(np.maximum(self.noise, 1e-30)), 0.0)
+            noise = self.noise[ok]
+            good = np.isfinite(noise) & (noise > 0.0)
+            s = np.zeros_like(noise)
+            s[good] = 1.0 / np.sqrt(noise[good])
             C_mat = _hermitian(s[:, :, None] * C_mat * s[:, None, :])
+            live &= good
         ev, U = np.linalg.eigh(C_mat)
-        mu = reference_eigenvalue(np.maximum(ev, 0.0), "noise")
-        ratio = np.where(mu > 0.0, ev[:, -1] / np.where(mu > 0.0, mu, 1.0), 0.0)
-        return U[:, :, -1], ratio
+        ev = np.maximum(ev, 0.0)
+        m = live.sum(axis=1)                                    # the other n_ant - m eigenvalues are 0
+        mu = np.zeros(ev.shape[0])
+        for k in np.unique(m[m > 0]):
+            mu[m == k] = reference_eigenvalue(ev[m == k, n_ant - k:], "noise")
+        u1[ok] = U[:, :, -1]
+        ratio[ok] = np.where(mu > 0.0, ev[:, -1] / np.where(mu > 0.0, mu, 1.0), 0.0)
+        return u1, ratio
 
     def update(
         self,
@@ -377,40 +448,55 @@ class OperationalChangeTracker:
         weights: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Ingest one new frame R_new (C, N, N) and return (updated_state, reset_mask (C,))."""
-        R = _hermitian(np.asarray(R_new, dtype=np.complex128))
+        R = np.asarray(R_new, dtype=np.complex128)
+        if R.ndim != 3 or R.shape[1] != R.shape[2]:
+            raise ValueError(f"R_new must have shape (chan, ant, ant), got {R.shape}")
+        if self.state is not None and R.shape != self.state.shape:
+            raise ValueError(f"R_new has shape {R.shape}, the state has {self.state.shape}")
+        if self.noise is not None and self.noise.shape != R.shape[:2]:
+            raise ValueError(f"noise must have shape {R.shape[:2]}, got {self.noise.shape}")
         n_chan = R.shape[0]
+        fresh = (np.all(np.isfinite(R.reshape(n_chan, -1)), axis=1)
+                 & np.any(np.einsum("cii->ci", R) != 0.0, axis=1))
+        R = _hermitian(np.where(fresh[:, None, None], R, 0.0))
         if self.state is None:
-            self.state = R.copy()
-            if self.angle_thresh is not None:
-                self._u1_state, _ = self._dominant_mode(self.state)
-            return self.state.copy(), np.zeros(n_chan, dtype=bool)
+            self.state = np.full(R.shape, np.nan, dtype=np.complex128)
+            self.stale_frames = np.zeros(n_chan, dtype=int)
+        self.stale_frames = np.where(fresh, 0, self.stale_frames + 1)
+        started = np.all(np.isfinite(self.state.reshape(n_chan, -1)), axis=1)
+        both = fresh & started
 
         reset = np.zeros(n_chan, dtype=bool)
-        need_dom = (self.angle_thresh is not None) or (self.excess_lin is not None and self.rfi_gate_excess)
-        u1_new, rfi_new = self._dominant_mode(R) if need_dom else (None, None)
+        use_excess = self.excess_lin is not None and weights is not None
+        need_dom = (self.angle_thresh is not None) or (use_excess and self.rfi_gate_excess)
+        if np.any(both) and need_dom:
+            u1_new, rfi_new = self._dominant_mode(R)
 
-        if self.excess_lin is not None and weights is not None:
+        if np.any(both) and use_excess:
             W = np.asarray(weights, dtype=np.complex128)
             if W.ndim == 2:
                 W = W[:, :, None]
+            if W.shape[:2] != R.shape[:2]:
+                raise ValueError(f"weights must have shape {R.shape[:2]} + (beam,), got {W.shape}")
             p_new = np.real(np.einsum("cib,cij,cjb->cb", W.conj(), R, W))
             p_old = np.real(np.einsum("cib,cij,cjb->cb", W.conj(), self.state, W))
             with np.errstate(divide="ignore", invalid="ignore"):
                 ratio = np.where((p_old > 0.0) & np.isfinite(p_new), p_new / p_old, 1.0)
             ex_trig = np.max(ratio, axis=1) > self.excess_lin
             if self.rfi_gate_excess:
-                assert rfi_new is not None
                 ex_trig &= rfi_new >= self.rfi_ratio_min
             reset |= ex_trig
 
-        if self.angle_thresh is not None:
-            assert u1_new is not None and rfi_new is not None and self._u1_state is not None
+        if np.any(both) and self.angle_thresh is not None:
+            assert self._u1_state is not None
             sin2 = 1.0 - np.abs(np.sum(u1_new.conj() * self._u1_state, axis=1)) ** 2
             reset |= (rfi_new >= self.rfi_ratio_min) & (sin2 > self.angle_thresh)
+        reset &= both
 
-        next_state = (1.0 - self.alpha) * self.state + self.alpha * R
-        if np.any(reset):
-            next_state[reset] = R[reset]
+        next_state = self.state.copy()
+        next_state[both] = (1.0 - self.alpha) * self.state[both] + self.alpha * R[both]
+        take = reset | (fresh & ~started)
+        next_state[take] = R[take]
         self.state = next_state
         if self.angle_thresh is not None:
             self._u1_state, _ = self._dominant_mode(self.state)
