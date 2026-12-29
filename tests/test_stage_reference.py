@@ -632,3 +632,48 @@ def test_compare_script_with_stage_gains_options(tmp_path):
     assert r.returncode == 0 and "MVDR STAGE MATCH" in r.stdout, r.stdout + r.stderr
     r = subprocess.run(base, capture_output=True, text=True)
     assert r.returncode == 1 and "MVDR STAGE MISMATCH" in r.stdout, r.stdout + r.stderr
+
+
+def test_stack_updates_in_random_chunks():
+    """Random frames without data, dead inputs, missing gains and sizes of the chunks: the chunks give
+    the updates of one run over every channel."""
+    from charts_mvdr.stage_reference import stack_updates
+
+    rng, partial, none = np.random.default_rng(13), 0, 0
+    for _ in range(80):
+        T, C, N, K = int(rng.integers(3, 9)), int(rng.integers(1, 7)), 4, 64
+        v = rng.standard_normal((T, C, N, K)) + 1j * rng.standard_normal((T, C, N, K))
+        if rng.random() < 0.7:
+            v[rng.random((T, C)) < rng.choice([0.2, 0.6, 0.9])] = 0
+        if rng.random() < 0.5:
+            v[:, rng.random(C) < 0.5, 1] = 0
+        S, g = v @ np.conj(np.swapaxes(v, 2, 3)), None
+        if rng.random() < 0.6:
+            g = np.exp(1j * rng.uniform(0, 6, (C, N)))
+            g[rng.random((C, N)) < 0.2] = np.nan
+            g[rng.random(C) < 0.3] = 0
+        c = StageConfig(beams=[(0.1, 0.2), (0, 0)], positions_x_m=rng.random(N), positions_y_m=rng.random(N),
+                        samples_per_frame=K, half_window=int(rng.integers(1, 4)), guard=0, min_frames=1,
+                        loading=float(rng.choice([0.0, 1.0, 10.0])), loading_ref=str(rng.choice(["min", "noise", "trace"])))
+        f, q = rng.uniform(3e8, 5e8, C), int(rng.integers(1, C + 1))
+        whole = run_stage(S, f, c, gains=g)
+        parts = [run_stage(S[:, i:i + q], f[i:i + q], c, gains=None if g is None else g[i:i + q]) for i in range(0, C, q)]
+        frames, weights, wng = stack_updates(parts, N)
+        assert frames == whole.update_frames
+        np.testing.assert_array_equal(weights, np.asarray(whole.weights).reshape(weights.shape))
+        np.testing.assert_array_equal(wng, np.asarray(whole.wng).reshape(wng.shape))
+        partial += len({tuple(o.update_frames) for o in parts}) > 1
+        none += not frames
+    assert partial >= 5 and none >= 1                           # the draws reach the hard cases
+
+
+def test_input_that_stops_during_the_run_keeps_the_last_weights():
+    """Input 1 is dead from frame 7. With loading_ref "min" the windows with only later frames are
+    singular: the last good weights stay, and none sits on the dead input."""
+    S, x, y = scene(n_frames=16, n_chan=2)
+    S = S.copy()
+    S[7:, :, 1] = S[7:, :, :, 1] = 0
+    out = run_stage(S, [F0, F0], cfg(x, y, half_window=2, guard=1, min_frames=2, loading=1.0, loading_ref="min"))
+    # the window of t is {t - 2, t + 2}: from t = 9 both frames are after the stop
+    assert out.failed and min(t for t, _ in out.failed) == 9
+    assert max(out.update_frames) < 9 and np.isfinite(out.power[1, 9:]).all()

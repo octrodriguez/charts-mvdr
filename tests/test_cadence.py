@@ -130,3 +130,14 @@ def test_script_errors(files, tmp_path):
     assert r.returncode == 1 and "--positions" in r.stderr
     r = run("--vis", files / "vis.npz", "--gains", files / "gains.npz", "--bands", "380-370", "--out", tmp_path / "x")
     assert r.returncode == 1 and "high edge" in r.stderr
+
+
+def test_training_dead_input_gives_nan_with_min_loading():
+    """Input 2 of channel 1 has only zeros: no weights in that channel, and the others do not change."""
+    R = true_covariance()[:, :3].copy()
+    a = np.ones((3, 4), complex)
+    healthy = cadence.training_weights(R, a, 6, 1.0, "min")
+    R[:, 1, 2] = R[:, 1, :, 2] = 0
+    W = cadence.training_weights(R, a, 6, 1.0, "min")
+    assert np.isnan(W[:, 1]).all()
+    np.testing.assert_array_equal(W[:, [0, 2]], healthy[:, [0, 2]])

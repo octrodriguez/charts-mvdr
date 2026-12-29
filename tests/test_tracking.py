@@ -171,6 +171,19 @@ def test_loading_ref_min_restores_nulling():
         tracking.batched_mvdr(np.eye(4)[None], np.ones((1, 4)), 1.0, loading_ref="trace")
 
 
+def test_run_tracking_dead_input_gives_nan_with_min_loading():
+    """An input with only zeros in one channel: no MVDR there, and the other channels do not change."""
+    freqs, gains, look, _ = setup()
+    vis = synthetic(freqs, rfi_chans={4, 5}, look_lm=look, gains=gains)
+    kw = dict(gains=gains, half_window=10, guard=1, loading=10.0, loading_ref="min")
+    healthy = tracking.run_tracking(vis, freqs * 1e6, X, Y, look, **kw)
+    vis[2, :, 3] = vis[:, 2, 3] = 0
+    r = tracking.run_tracking(vis, freqs * 1e6, X, Y, look, **kw)
+    rest = [0, 1, 2, 4, 5]
+    assert np.isnan(r["power"][1][:, 3]).all() and np.isfinite(r["power"][0][:, 3]).all()
+    np.testing.assert_array_equal(r["power"][:, :, rest], healthy["power"][:, :, rest])
+
+
 def test_fig_real_nulling(tmp_path):
     tool = Path(__file__).resolve().parents[1] / "tools" / "fig_real_nulling.py"
     f = np.linspace(360, 430, 50)

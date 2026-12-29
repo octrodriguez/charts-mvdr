@@ -273,3 +273,55 @@ def test_mvdr_weights_nan_input_gives_nan():
     R[3, 3] = np.nan
     for ref in ("trace", "noise", "min", "absolute"):
         assert np.isnan(mvdr_weights(R, a, 0.1, ref)).all()
+
+
+@pytest.mark.parametrize("loading", [0.0, 50.0])
+def test_indefinite_matrix_gives_nan(loading):
+    """A negative eigenvalue is not a noise floor: the "min" loading is 0 and there are no weights."""
+    F, a = np.diag([-1e-3, 0.1, 1.0, 2.0]).astype(complex)[None], np.ones((1, 4), complex)
+    assert np.isnan(batched_mvdr(F, a, loading, "min")).all()
+    assert np.isnan(mvdr_filter(F, loading, "min")).all()
+    assert np.isnan(mvdr_weights(F[0], a[0], loading, "min")).all()
+
+
+@pytest.mark.parametrize("kind", ["zero input", "equal inputs", "few samples"])
+def test_singular_covariance_without_loading_gives_nan(kind):
+    """Without loading no reference helps."""
+    F, a = draws(np.random.default_rng(10), 8, kind, m=50)
+    for ref, one in (("min", "min"), ("median", "noise")):
+        assert np.isnan(batched_mvdr(F, a, 0.0, ref)).all()
+        assert np.isnan(mvdr_filter(F, 0.0, ref)).all()
+        assert all(np.isnan(mvdr_weights(R, d, 0.0, one)).all() for R, d in zip(F, a))
+
+
+@pytest.mark.parametrize("loading", [0.0, 1.0, 50.0, 1000.0])
+@pytest.mark.parametrize("n", [4, 16])
+@pytest.mark.parametrize("kind", ["zero input", "equal inputs"])
+def test_singular_with_interference_and_gains_gives_nan(kind, n, loading):
+    """20 dB of interference and unequal complex gains make the rounding noise of the smallest
+    eigenvalue larger, and give it either sign."""
+    rng = np.random.default_rng(11)
+    m, K = 200, 4 * n
+    x = rng.standard_normal((m, n, K)) + 1j * rng.standard_normal((m, n, K))
+    x += 10 * np.exp(1j * rng.uniform(0, 2 * np.pi, (m, n, 1))) * (rng.standard_normal((m, 1, K))
+                                                                  + 1j * rng.standard_normal((m, 1, K)))
+    x[:, 1] = 0 if kind == "zero input" else x[:, 0]
+    g = rng.uniform(0.3, 3.0, (m, n)) * np.exp(1j * rng.uniform(0, 2 * np.pi, (m, n)))
+    F = g[:, :, None] * (x @ np.conj(np.swapaxes(x, 1, 2)) / K) * g.conj()[:, None, :]
+    a = np.exp(1j * rng.uniform(0, 2 * np.pi, (m, n)))
+    assert np.isnan(batched_mvdr(F, a, loading, "min")).all()
+    assert np.isnan(mvdr_filter(F, loading, "min")).all()
+    assert all(np.isnan(mvdr_weights(R, d, loading, "min")).all() for R, d in zip(F, a))
+
+
+@pytest.mark.parametrize("ref", ["min", "median"])
+@pytest.mark.parametrize("n", [4, 16])
+def test_small_single_precision_arrays_with_interference_keep_their_weights(n, ref):
+    """30 dB of interference in complex64: far above the rounding, so the weights are those of double."""
+    rng = np.random.default_rng(12)
+    x = rng.standard_normal((40, n, 4 * n)) + 1j * rng.standard_normal((40, n, 4 * n))
+    s = np.exp(1j * rng.uniform(0, 2 * np.pi, (40, n, 1)))
+    x += 10**1.5 * s * (rng.standard_normal((40, 1, 4 * n)) + 1j * rng.standard_normal((40, 1, 4 * n)))
+    F, a = x @ np.conj(np.swapaxes(x, 1, 2)) / (4 * n), np.exp(1j * rng.uniform(0, 2 * np.pi, (40, n)))
+    w = batched_mvdr(F, a, 1.0, ref)
+    np.testing.assert_allclose(batched_mvdr(F.astype(np.complex64), a, 1.0, ref), w, atol=2e-3 * np.abs(w).max())
