@@ -113,6 +113,7 @@ charts_mvdr/                    # importable package (pip install -e .)
   cadence.py                    # stale MVDR weights: excess output power versus weight age, per band
   stage_reference.py            # NumPy reference of the Kotekan MVDR stage (blind local covariance window, gains)
   klt_reference.py              # NumPy reference of the Kotekan KLT slow path (protected subspace, hard nulls) and the tracker's KLT weights
+  baseband.py                   # raw Kotekan baseband dumps: frame headers, short covariances (gaps, dispersed start, windows)
   sim_cpu.py                    # CPU tier: analytic covariance, voltage simulation
 scripts/
   00_check_assumptions.py       # runs all checks on a frame, summary per check
@@ -137,6 +138,7 @@ scripts/
   19_fringe_recovery.py         # Sun fringe recovery in RFI bands after nulling (MVDR filter or whitened eigenmode projection); 2-D phase vs model; running window with held updates and noise-floor debiasing
   20_nulling_gains.py           # per-antenna power before/after eigenmode nulling (BURSTT-style) and the voltage-domain matrices M = P G^-1
   21_weight_cadence.py          # how often MVDR weights must be recomputed: excess power of stale weights per band and lag
+  23_baseband_covariances.py    # raw baseband dumps: is the recording continuous (check), covariances of 1 to 100 ms as cubes (blocks, mean)
 jobs/
   validate_mvdr.sh              # Slurm: 03_validate_mvdr sweeps (CPU node)
   build_kotekan.sh              # Slurm: build Kotekan with CUDA (GPU node)
@@ -301,6 +303,13 @@ python tools/fig_phase2d_nulling.py --vis <cube.npz> --gains <gains_sun_*.npz> \
 # for a fixed look direction. Extract the cube with --stride 1 so lags start at one frame.
 python scripts/21_weight_cadence.py --vis <cube.npz> --gains <gains_sun_*.npz> \
     --bands <MHz ranges> --out <prefix>
+
+# Raw baseband dump: is it one recording? Then covariances shorter than an integration, as cubes for the
+# scripts above. charts_utils RawBasebandReader gives the voltages, only of continuous dumps; this also
+# takes gaps, a dispersed start and separate windows.
+python scripts/23_baseband_covariances.py check <dump_dir> [--period-ms <ms>]
+python scripts/23_baseband_covariances.py blocks --dump <dump_dir> --channels <lo-hi:number,...> --out <prefix> \
+    [--antennas <a,b,c> --dense-ms 1 --dense-s 12 --sparse-ms 10 --sparse-every 0.5]
 
 # Figures from the Kotekan stage: beam response of the applied weights (07 --stage-npz, then
 # tools/fig_beam_response.py) and waterfalls of a paired FRB window (15)
