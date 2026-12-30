@@ -110,7 +110,8 @@ def test_the_exit_code_and_the_output_of_the_command_are_kept(live, tmp_path):
     assert (tmp_path / "out.log").read_text() == "a b\n"
 
 
-def test_the_command_and_its_children_stop_when_packets_are_lost(live, tmp_path):
+@pytest.mark.parametrize("restarted", [False, True])
+def test_the_command_and_its_children_stop_when_packets_are_lost(restarted, live, tmp_path):
     log = tmp_path / "out.log"
     p = subprocess.Popen(["bash", str(live.jobs / "run_watched.sh"), str(log), "bash", "-c", "sleep 50 & echo $!; wait"],
                          env=live.env, stdout=subprocess.PIPE, text=True)
@@ -118,9 +119,13 @@ def test_the_command_and_its_children_stop_when_packets_are_lost(live, tmp_path)
     while not (log.exists() and log.read_text().strip()) and time.monotonic() < until:
         time.sleep(0.1)
     child = int(log.read_text())
-    live.write("12048.metrics", metrics(103, 5))
+    if restarted:                                                                   # its counters go back to a small number
+        live.write("12048.metrics", metrics(1))
+        time.sleep(2.5)
+        assert p.poll() is None
+    live.write("12048.metrics", metrics(4) if restarted else metrics(103, 5))
     out, _ = p.communicate(timeout=30)
-    assert p.returncode == 3 and "lost 3 packets" in out
+    assert p.returncode == 3 and "lost 3 packets" in out and ("started again" in out) == restarted
     time.sleep(0.5)
     stat = Path(f"/proc/{child}/stat")
     assert not stat.exists() or stat.read_text().split(")")[-1].split()[0] == "Z"

@@ -34,7 +34,9 @@ set +m
 trap 'kill -- -$JOB 2> /dev/null; echo "stopped by the user"; exit 130' INT TERM
 while kill -0 "$JOB" 2> /dev/null; do
   for ((i = 0; i < CHECK; i++)); do sleep 1; kill -0 "$JOB" 2> /dev/null || break; done
-  if NOW=$(lost_packets) && [ -n "$NOW" ] && [ "$NOW" -gt "$FIRST" ]; then
+  if ! NOW=$(lost_packets) || [ -z "$NOW" ]; then continue; fi
+  if [ "$NOW" -lt "$FIRST" ]; then echo "the live Kotekan started again: its counters are now at $NOW"; FIRST=$NOW; fi
+  if [ "$NOW" -gt "$FIRST" ]; then
     kill -- -"$JOB" 2> /dev/null
     echo "STOPPED after $SECONDS s: the live Kotekan lost $((NOW - FIRST)) packets"
     exit 3
