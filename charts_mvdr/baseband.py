@@ -72,13 +72,23 @@ def _frame_size(f, size, head, declared):
                 return rows, step
     for n_chan in (N_CHAN // 2, N_CHAN):                                # one short capture, filled with zeros to a whole frame
         rows, rest = divmod(size - HEADER.size, n_chan * head.n_inputs)
-        if not rest and rows >= head.valid > 0:
-            return rows, size
+        if not rest and rows >= head.valid > 0 and _zeros_from(f, HEADER.size + head.valid * n_chan * head.n_inputs):
+            return rows, size                                           # the zeros tell 336 from 672 channels
     return None
 
 
+def _zeros_from(f, start, block=1 << 20):
+    """True if all the bytes of the file from start to the end are zero."""
+    f.seek(start)
+    while data := f.read(block):
+        if data.count(0) != len(data):
+            return False
+    return True
+
+
 def read_headers(path, rows_per_frame=None):
-    """(rows per frame, bytes per frame, list of Header) of one file. It reads 96 bytes per frame, never the samples."""
+    """(rows per frame, bytes per frame, list of Header) of one file. It reads 96 bytes per frame, and the samples only to
+    find the zeros at the end of a short capture."""
     path = Path(path)
     size = path.stat().st_size
     with path.open("rb") as f:
