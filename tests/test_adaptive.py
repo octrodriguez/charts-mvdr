@@ -408,3 +408,56 @@ def test_interp_sefd_freq():
     for args in ((sefd, f[:4]), (sefd, np.full(5, np.nan)), (sefd[None], f)):
         with pytest.raises(ValueError):
             ad.interp_sefd_freq(*args)
+
+
+def test_white_noise_gain_of_one_beam_with_an_input_left_out():
+    for n_chan in (1, 3):
+        F, A = np.tile(np.eye(4, dtype=complex), (n_chan, 1, 1)), np.ones((n_chan, 4), dtype=complex)
+        noise = np.ones((n_chan, 4))
+        noise[:, 0] = 0.0
+        W, used = ad.mvdr_by_input(F, A, noise), ad.usable_inputs(F, noise)
+        one = ad.white_noise_gain(W, A, used)
+        np.testing.assert_allclose(one, np.ones(n_chan))
+        np.testing.assert_array_equal(one, ad.white_noise_gain(W[:, :, None], A[:, :, None], used)[:, 0])
+
+
+@pytest.mark.parametrize("frac", [None, 0.1])
+def test_negative_power_is_not_a_dead_input(frac):
+    F, A, noise = np.diag([-0.5, 1.0, 1.0, 2.0]).astype(complex)[None], np.ones((1, 4, 1), dtype=complex), np.ones((1, 4))
+    assert ad.usable_inputs(F, noise, frac).all()
+    assert np.isnan(ad.mvdr_by_input(F, A, noise, 0.05, dead_diag_frac=frac)).all()
+    assert np.isnan(ad.coarse_projector(F, noise, 0.05, dead_diag_frac=frac)).all()
+    assert np.isnan(ad.adaptive_wng_mvdr(F, A, noise, dead_diag_frac=frac).weights).all()
+
+
+def test_protect_gives_nan_where_the_loaded_covariance_is_not_positive_definite():
+    A, noise = np.ones((2, 4, 1), dtype=complex), np.ones((2, 4))
+    F = np.stack([np.diag([-10.0, 1.0, 1.0, 2.0]), np.diag([1.0, 1.0, 1.0, 2.0])]).astype(complex)
+    W = ad.mvdr_by_input(F, A, noise, 1.0, protect=A)
+    assert np.isnan(W[0]).all() and np.isfinite(W[1]).all()
+
+
+def test_adaptive_loading_does_not_change_a_slightly_negative_eigenvalue():
+    F, A, noise = np.diag([-0.04, 1.0, 1.0, 2.0]).astype(complex)[None], np.ones((1, 4, 1), dtype=complex), np.ones((1, 4))
+    res = ad.adaptive_wng_mvdr(F, A, noise, cap_excess_db=None, l_min=0.05)
+    np.testing.assert_allclose(res.weights, ad.mvdr_by_input(F, A, noise, 0.05), atol=1e-12)
+
+
+@pytest.mark.parametrize("diag, noise", [
+    ([1e-12j, 0, 0, 0], None), ([-1, -1, -1, -1], None), ([1, 1, 1, -1], None), ([0, 0, 0, 1], [[1.0, 1.0, 1.0, 0.0]]),
+])
+def test_tracker_ignores_frames_without_real_power_in_the_inputs_in_use(diag, noise):
+    t = ad.OperationalChangeTracker(noise=None if noise is None else np.array(noise))
+    before, _ = t.update(np.eye(4, dtype=complex)[None])
+    after, reset = t.update(np.diag(np.array(diag, dtype=complex))[None])
+    np.testing.assert_array_equal(after, before)
+    assert t.stale_frames.tolist() == [1] and not reset.any()
+
+
+def test_limits_that_are_not_numbers_are_refused():
+    F, A, noise = np.eye(4, dtype=complex)[None], np.ones((1, 4, 1), dtype=complex), np.ones((1, 4))
+    for kw in ({"l_max": np.inf}, {"l_min": np.inf, "l_max": np.inf}, {"rfi_ratio_min": np.nan}, {"blank_rho2": np.nan}):
+        with pytest.raises(ValueError):
+            ad.adaptive_wng_mvdr(F, A, noise, **kw)
+    with pytest.raises(ValueError):
+        ad.OperationalChangeTracker(rfi_ratio_min=np.nan)

@@ -65,7 +65,8 @@ def usable_inputs(F: np.ndarray, noise: np.ndarray, dead_diag_frac: float | None
     it has no value), or where its power F_ii is exactly 0. `dead_diag_frac` also leaves out inputs
     that are almost dead: F_ii / noise_i below that fraction of the noise floor (median eigenvalue of
     the whitened covariance). That needs more than half of the inputs healthy. An input with NaN in F
-    is not left out: the channel gives NaN, because the fault is before this step.
+    is not left out: the channel gives NaN, because the fault is before this step. Neither is one with
+    F_ii < 0, which no power can have: it stays, and the solvers test the covariance with it.
     """
     F, noise = np.asarray(F), np.asarray(noise, dtype=float)
     if F.ndim != 3 or F.shape[1] != F.shape[2] or noise.shape != F.shape[:2]:
@@ -78,7 +79,8 @@ def usable_inputs(F: np.ndarray, noise: np.ndarray, dead_diag_frac: float | None
         raise ValueError(f"dead_diag_frac must be in (0, 1) or None, got {dead_diag_frac}")
     for ch, ant in list(_input_groups(used)):
         s, C, _, _, mu, valid = _whiten_and_protect(F[np.ix_(ch, ant, ant)], noise[np.ix_(ch, ant)])
-        dead = valid[:, None] & (np.real(np.einsum("cii->ci", C)) < dead_diag_frac * mu[:, None])
+        diag = np.real(np.einsum("cii->ci", C))
+        dead = valid[:, None] & (diag >= 0.0) & (diag < dead_diag_frac * mu[:, None])
         used[np.ix_(ch, ant)] &= ~dead
     return used
 
@@ -211,11 +213,14 @@ def _normalize_weights(X: np.ndarray, A: np.ndarray) -> np.ndarray:
 def white_noise_gain(W: np.ndarray, A: np.ndarray, used: np.ndarray | None = None) -> np.ndarray:
     """Standard element WNG = (||a||^2 ||w||^2) / |w^H a|^2, linear (>= 1), shape (chan, beam).
 
+    W and A are (chan, ant, beam), or (chan, ant) for one beam, which gives (chan,).
     The reference is the DFT beam of every input of A. With `used` (chan, ant) it is the DFT beam of
     those inputs only: without it, m of N inputs in use add 10 log10(N / m) dB.
     """
     a2 = np.abs(A) ** 2
-    num = np.sum(a2 if used is None else a2 * used[:, :, None], axis=1) * np.sum(np.abs(W) ** 2, axis=1)
+    if used is not None:
+        a2 = a2 * (used if a2.ndim == 2 else used[:, :, None])
+    num = np.sum(a2, axis=1) * np.sum(np.abs(W) ** 2, axis=1)
     den = np.abs(np.sum(A.conj() * W, axis=1)) ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(den > 0.0, num / den, np.nan)
@@ -236,8 +241,8 @@ def mvdr_by_input(
     mu = median(eig(S^-1/2 F S^-1/2)). When `protect` is given, uses a subspace-restricted
     Generalized Sidelobe Canceller so protected sky sources do not self-null while off-beam
     RFI above `protect_rfi_ratio * mu` is still nulled (the limit of this protection is in
-    `_protected_gsc_weights`). Returns NaN in singular channels, and in channels where `protect`
-    is not finite. Inputs without a valid noise or without power get the weight 0 (usable_inputs).
+    `_protected_gsc_weights`). Returns NaN where F + loading * mu * S is not positive definite, with
+    `protect` or without it, and in channels where `protect` is not finite. Inputs without a valid noise or without power get the weight 0 (usable_inputs).
     """
     loading = _check_loading(loading)
     A_arr = np.asarray(A, dtype=np.complex128)
@@ -264,15 +269,15 @@ def mvdr_by_input(
         return out[:, :, 0] if squeeze else out
     s, C, ev, U, mu, valid = _whiten_and_protect(F, noise)
     out = np.full(A_arr.shape, np.nan, dtype=np.complex128)
+    delta = loading * mu
+    ok = valid & positive_definite(ev, delta)
     if protect is not None:
-        if np.any(valid):
-            out[valid] = _protected_gsc_weights(
-                C[valid], A_arr[valid], s[valid], mu[valid], protect[valid], loading=loading,
+        if np.any(ok):
+            out[ok] = _protected_gsc_weights(
+                C[ok], A_arr[ok], s[ok], mu[ok], protect[ok], loading=loading,
                 protect_rfi_ratio=protect_rfi_ratio,
             )
         return out[:, :, 0] if squeeze else out
-    delta = loading * mu
-    ok = valid & positive_definite(ev, delta)
     if np.any(ok):
         d_tilde = s[ok, :, None] * A_arr[ok]
         v = np.einsum("cji,cjb->cib", U[ok].conj(), d_tilde)
@@ -364,8 +369,10 @@ def adaptive_wng_mvdr(
     for name, cap in (("cap_excess_db", cap_excess_db), ("cap_total_db", cap_total_db)):
         if cap is not None and not float(cap) >= 0.0:
             raise ValueError(f"{name} must be >= 0 or None, got {cap}")
-    if not (0.0 < l_min <= l_max) or n_iter < 1:
-        raise ValueError(f"need 0 < l_min <= l_max and n_iter >= 1, got {l_min}, {l_max}, {n_iter}")
+    if not (0.0 < l_min <= l_max < np.inf) or n_iter < 1:
+        raise ValueError(f"need 0 < l_min <= l_max < inf and n_iter >= 1, got {l_min}, {l_max}, {n_iter}")
+    if np.isnan(rfi_ratio_min) or (blank_rho2 is not None and np.isnan(blank_rho2)):
+        raise ValueError(f"rfi_ratio_min and blank_rho2 must not be NaN, got {rfi_ratio_min} and {blank_rho2}")
     A_arr = np.asarray(A, dtype=np.complex128)
     if A_arr.ndim == 2:
         A_arr = A_arr[:, :, None]
@@ -394,7 +401,7 @@ def adaptive_wng_mvdr(
     if not np.any(valid):
         return result
 
-    ev_v = np.maximum(ev[valid], 0.0)
+    ev_v = ev[valid]                                            # may be < 0, but ev + l_min mu > 0
     U_v = U[valid]
     mu_v = mu[valid]
     s_v = s[valid]
@@ -489,7 +496,8 @@ class OperationalChangeTracker:
       2. RFI-gated dominant-subspace rotation: sin^2(theta) = 1 - |u1_new^H u1_old|^2 > angle_thresh
          in channels where lambda_max / mu > rfi_ratio_min (clean channels never trigger).
 
-    A channel with NaN or Inf, or without power in any input, has no data in that frame: it keeps
+    A channel with NaN or Inf, with a negative power, or without power in any input in use (those with
+    a valid noise, or all of them without `noise`), has no data in that frame: it keeps
     its state and is not a reset. `stale_frames` (C,) counts the frames since the last one with
     data, so that the caller can see an old state. A channel without data so far has a NaN state,
     and starts at its first frame with data.
@@ -510,6 +518,8 @@ class OperationalChangeTracker:
             raise ValueError(f"excess_db must be >= 0 or None, got {excess_db}")
         if angle_thresh is not None and not 0.0 <= angle_thresh <= 1.0:
             raise ValueError(f"angle_thresh must be in [0, 1] or None, got {angle_thresh}")
+        if np.isnan(rfi_ratio_min):
+            raise ValueError("rfi_ratio_min must not be NaN")
         self.alpha = float(alpha)
         self.excess_lin = None if excess_db is None else 10.0 ** (float(excess_db) / 10.0)
         self.angle_thresh = None if angle_thresh is None else float(angle_thresh)
@@ -564,8 +574,11 @@ class OperationalChangeTracker:
         if self.noise is not None and self.noise.shape != R.shape[:2]:
             raise ValueError(f"noise must have shape {R.shape[:2]}, got {self.noise.shape}")
         n_chan = R.shape[0]
+        power = np.real(np.einsum("cii->ci", R))
+        if self.noise is not None:
+            power = np.where(np.isfinite(self.noise) & (self.noise > 0.0), power, 0.0)
         fresh = (np.all(np.isfinite(R.reshape(n_chan, -1)), axis=1)
-                 & np.any(np.einsum("cii->ci", R) != 0.0, axis=1))
+                 & np.all(power >= 0.0, axis=1) & np.any(power > 0.0, axis=1))
         R = _hermitian(np.where(fresh[:, None, None], R, 0.0))
         if self.state is None:
             self.state = np.full(R.shape, np.nan, dtype=np.complex128)
