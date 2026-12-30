@@ -5,7 +5,9 @@
 # and writes no files. The analysis runs on idle CPU threads (at most THREADS, 4) with the lowest priority. It ends with
 # the exit code of the command, with 2 if it did not start it, or with 3 if it had to stop it
 # (packets lost, or counters that do not answer 3 times). It never touches the live
-# Kotekan. The idle threads are chosen once, at the start. It does not limit the memory: look at free -h first, or give a limit in the command, for example
+# Kotekan. The idle threads are chosen once, at the start. An idle thread can still disturb the capture (same PCIe or
+# memory path as the network card): list those in AVOID_CPUS="16-18,30" or, once for each machine, in
+# ~/.config/charts/avoid_cpus. It does not limit the memory: look at free -h first, or give a limit in the command, for example
 #   bash jobs/run_watched.sh out.log systemd-run --user --scope -p MemoryMax=12G -- python scripts/...
 set -u
 trap '' HUP                                   # goes on if the SSH connection falls
