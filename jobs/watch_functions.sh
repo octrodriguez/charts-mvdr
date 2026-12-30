@@ -4,27 +4,35 @@
 # Source this file: . jobs/watch_functions.sh
 
 live_kotekan() {                              # processes of other users
-  pgrep -x kotekan | while read -r p; do [ "$(ps -o uid= -p "$p" | tr -d ' ')" != "$(id -u)" ] && echo "$p"; done
+  pgrep -x kotekan | while read -r p; do
+    owner=$(ps -o uid= -p "$p" | tr -d ' ')
+    if [ -n "$owner" ] && [ "$owner" != "$(id -u)" ]; then echo "$p"; fi
+  done
 }
-metrics_port() {                              # port of the REST server of process $1, from its arguments
-  local port
+config_file() {                               # configuration file of process $1, from its arguments
+  ps -ww -o args= -p "$1" | sed 's/$/ /' | sed -n 's/.* \(-c\|--config\)[ =]\([^ ]*\) .*/\2/p'
+}
+metrics_port() {                              # port of the REST server of process $1, from its arguments or its file
+  local port file
   port=$(ps -ww -o args= -p "$1" | sed 's/$/ /' | sed -n 's/.* \(-b\|--bind-address\)[ =][^ ]*:\([0-9][0-9]*\) .*/\2/p')
+  file=$(config_file "$1")
+  [ -z "$port" ] && [ -r "$file" ] && port=$(sed -n 's/^ *rest_server_port: *\([0-9][0-9]*\).*/\1/p' "$file" | head -n 1)
   echo "${port:-12048}"
 }
 captures() {                                  # does process $1 receive packets with DPDK? yes, no, or empty if it does not answer
   local config file
   config=$(curl -s -m 10 "http://127.0.0.1:$(metrics_port "$1")/config")
   if [ -z "$config" ]; then                   # no answer: read the file it was started with, if we may
-    file=$(ps -ww -o args= -p "$1" | sed -n 's/.* -c \([^ ]*\).*/\1/p')
-    [ -r "$file" ] && config=$(sed 's/^\( *\)kotekan_stage: *"\{0,1\}/"kotekan_stage":"/' "$file")
+file=$(config_file "$1")
+    [ -r "$file" ] && config=$(sed 's/^\( *\)kotekan_stage: *["'"'"']\{0,1\}/"kotekan_stage":"/' "$file")
   fi
   case $config in
     *'"kotekan_stage":"dpdk'* | *'"kotekan_stage": "dpdk'*) echo yes ;;
     *'"kotekan_stage"'*) echo no ;;
   esac
 }
-lost_packets() {                              # lost packets of every live Kotekan that captures (0 if none does); empty if one does not answer
-  local p n sum=0
+packet_counts() {                             # "process:lost" of every live Kotekan that captures; empty output and code 1 if one does not answer
+  local p n out=
   for p in $(live_kotekan); do
     case $(captures "$p") in
       no) continue ;;
@@ -32,9 +40,38 @@ lost_packets() {                              # lost packets of every live Kotek
     esac
     n=$(curl -s -m 5 "http://127.0.0.1:$(metrics_port "$p")/metrics" | awk '/^kotekan_dpdk_(rx_lost_packets|nic_rx_missed|nic_rx_ring_full_dropped_packets)_total/ {s += $2; n++} END {if (n) printf "%.0f", s}')
     [ -z "$n" ] && return 1
-    sum=$((sum + n))
+    out="$out $p:$n"
   done
-  echo "$sum"
+  echo "${out:- none}"
+}
+new_losses() {                                # packets lost from the counts $1 to the counts $2, for each process apart
+  awk -v a="$1" -v b="$2" 'BEGIN {           # a new process, or a counter that went back, starts from 0
+    n = split(a, x, " "); for (i = 1; i <= n; i++) {split(x[i], y, ":"); old[y[1]] = y[2]}
+    n = split(b, x, " "); for (i = 1; i <= n; i++) {split(x[i], y, ":"); s += y[2] >= old[y[1]] ? y[2] - old[y[1]] : y[2]}
+    printf "%.0f\n", s}'
+}
+stop_job() {                                  # end the process group $1, by force if it does not end in 10 s
+  kill -- -"$1" 2> /dev/null
+  for _ in $(seq 20); do kill -0 -- -"$1" 2> /dev/null || return 0; sleep 0.5; done
+  kill -9 -- -"$1" 2> /dev/null
+}
+watch_job() {                                 # wait for the process group $1; code 3 if it had to stop it. $2: counts at the start, $3: seconds between checks
+  local now blind=0 lost
+  while kill -0 "$1" 2> /dev/null; do
+    for ((i = 0; i < $3; i++)); do sleep 1; kill -0 "$1" 2> /dev/null || break; done
+    if ! now=$(packet_counts); then
+      blind=$((blind + 1))
+      if [ "$blind" -ge 3 ]; then stop_job "$1"; echo "STOPPED after $SECONDS s: the counters did not answer 3 times"; return 3; fi
+      continue
+    fi
+    blind=0
+    lost=$(new_losses "$2" "$now")
+    if [ "$lost" -gt 0 ]; then stop_job "$1"; echo "STOPPED after $SECONDS s: the live Kotekan lost $lost packets"; return 3; fi
+  done
+}
+lost_since() {                                # for the last message: packets lost since the counts $1, or unknown
+  local now
+  if now=$(packet_counts); then new_losses "$1" "$now"; else echo unknown; fi
 }
 describe_live() {                             # one line for each live Kotekan
   local p

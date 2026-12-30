@@ -82,20 +82,44 @@ def test_lost_packets_of_the_other_users_that_capture(live):
     live.process(12, "kotekan --bind-address 0.0.0.0:12055 -c a.yaml", OTHER, DPDK, metrics(7), port=12055)
     live.process(13, "kotekan -c b.yaml -b 127.0.0.1:12060", OTHER, '{"r":{"kotekan_stage":"rawFileRead"}}', metrics(1000), port=12060)
     live.process(14, "kotekan -c mine.yaml -b 127.0.0.1:12061", os.getuid(), DPDK, metrics(5000), port=12061)
-    r = live.function("lost_packets")
-    assert (r.stdout.strip(), r.returncode) == ("112", 0)
+    r = live.function("packet_counts")
+    assert (r.stdout.split(), r.returncode) == (["11:105", "12:7"], 0)
 
 
 def test_no_live_kotekan_and_one_that_does_not_answer(site, tmp_path):
-    assert site.function("lost_packets").stdout.strip() == "0"
+    assert site.function("packet_counts").stdout.strip() == "none"
     config = tmp_path / "live.yaml"
     config.write_text("net:\n  kotekan_stage: dpdkCore\n")                          # no REST: the file says that it captures
     site.process(21, f"kotekan -c {config}", OTHER)
-    r = site.function("lost_packets")
+    r = site.function("packet_counts")
     assert r.stdout.strip() == "" and r.returncode == 1
     config.unlink()                                                                 # nothing says if it captures
-    r = site.function("lost_packets")
+    r = site.function("packet_counts")
     assert r.stdout.strip() == "" and r.returncode == 1
+
+
+def test_the_file_gives_the_port_and_the_stage(site, tmp_path):
+    config = tmp_path / "live.yaml"
+    config.write_text("rest_server_port: 12077\nnet:\n  kotekan_stage: 'dpdkCore'\n")
+    site.process(31, f"kotekan --config {config}", OTHER, counters=metrics(9), port=12077)
+    assert site.function("packet_counts").stdout.split() == ["31:9"]
+
+
+@pytest.mark.parametrize("before,now,lost", [("none", "none", 0), ("1:100", "1:103", 3), ("1:100", "1:50", 50), ("1:100", "2:4", 4),
+                                             ("1:100 2:10", "1:0 2:90", 80), ("1:100 2:10", "2:10", 0), ("none", "1:0", 0)])
+def test_losses_are_counted_for_each_process(before, now, lost, site):
+    assert site.function(f"new_losses '{before}' '{now}'").stdout.strip() == str(lost)
+
+
+def test_the_command_stops_if_the_counters_go_away(live, tmp_path):
+    p = subprocess.Popen(["bash", str(live.jobs / "run_watched.sh"), str(tmp_path / "out.log"), "sleep", "50"],
+                         env=live.env, stdout=subprocess.PIPE, text=True)
+    until = time.monotonic() + 30
+    while not (tmp_path / "out.log").exists() and time.monotonic() < until:
+        time.sleep(0.1)
+    (live.site / "12048.metrics").unlink()
+    out, _ = p.communicate(timeout=40)
+    assert p.returncode == 3 and "did not answer" in out
 
 
 def test_idle_threads_are_threads_of_this_machine(site):
@@ -120,12 +144,12 @@ def test_the_command_and_its_children_stop_when_packets_are_lost(restarted, live
         time.sleep(0.1)
     child = int(log.read_text())
     if restarted:                                                                   # its counters go back to a small number
-        live.write("12048.metrics", metrics(1))
+        live.write("12048.metrics", metrics(0))
         time.sleep(2.5)
         assert p.poll() is None
-    live.write("12048.metrics", metrics(4) if restarted else metrics(103, 5))
+    live.write("12048.metrics", metrics(3) if restarted else metrics(103, 5))
     out, _ = p.communicate(timeout=30)
-    assert p.returncode == 3 and "lost 3 packets" in out and ("started again" in out) == restarted
+    assert p.returncode == 3 and "lost 3 packets" in out
     time.sleep(0.5)
     stat = Path(f"/proc/{child}/stat")
     assert not stat.exists() or stat.read_text().split(")")[-1].split()[0] == "Z"
