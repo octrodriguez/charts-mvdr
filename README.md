@@ -145,6 +145,9 @@ jobs/
   mvdr_kotekan.sh               # Slurm: correlator + chartsMVDRBeams on a window, comparison with 13
   tracker_gains_poc.sh          # Slurm: calibration test of cudaDirectBeamTracker with known gains
   kotekan_test_charts.sh        # Slurm: build and run Kotekan's test_charts suites (+ cal-solver workflow test)
+  run_watched.sh                # no Slurm: one analysis beside a live Kotekan, stopped if that Kotekan loses packets
+  build_kotekan_cpu.sh          # no Slurm: CPU-only Kotekan in its own worktree beside a live Kotekan, with the same watch
+  watch_functions.sh            # packet counters of the live Kotekans of other users, and idle CPU threads (sourced by both)
 tests/                          # pytest suite (no external data needed)
 tools/
   export_md.py                  # export tracked source files as one Markdown bundle
@@ -318,6 +321,11 @@ sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,WINDOW_DIR=<window_dir> jobs/
 sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree> jobs/kotekan_test_charts.sh
 sbatch --dependency=afterok:<build_job> --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,CAL_SOLVER=true \
     jobs/kotekan_test_charts.sh
+
+# On a machine where another user runs a live Kotekan: work on idle CPU threads, and stop if it loses packets.
+# The memory has no limit here: look at free -h first
+bash jobs/run_watched.sh <log> python scripts/16_rfi_census.py extract --input <run_dir> --antennas <a,b,c> --out <vis.npz>
+nohup bash jobs/build_kotekan_cpu.sh <kotekan_clone> <commit> > <log> 2>&1 &
 
 # MVDR and saturation analysis of the correlated window (CPU; run list in a text file)
 sbatch --export=ALL,WINDOW_DIR=<window_dir>,CORR_DIR=<dump_dir>,OUT_DIR=<out_dir>,LOOK="L M",RUNS_FILE=<runs.txt> \
