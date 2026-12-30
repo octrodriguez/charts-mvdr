@@ -75,11 +75,12 @@ def dispersed(tmp_path_factory):
 
 
 def direct(x, q, a, b, columns):
-    """Mean of v v^H of channel q for the spectra a .. b, without the samples of only zeros. v = conj(x)."""
-    raw = x[q, a - 1000:b - 1000][:, columns].astype(int)
+    """Mean of v v^H of channel q for the spectra a .. b, without the samples that are 0 in every input. v = conj(x)."""
+    every = x[q, a - 1000:b - 1000]
+    raw = every[:, columns].astype(int)
     signed = lambda n: np.where(n > 7, n - 16, n)  # noqa: E731
     v = signed(raw >> 4) - 1j * signed(raw & 15)
-    return v.T @ v.conj() / max(int(np.any(raw != 0, axis=1).sum()), 1)
+    return v.T @ v.conj() / max(int(np.any(every != 0, axis=1).sum()), 1)
 
 
 def test_blocks_take_the_same_spectra_in_every_channel(dispersed):
@@ -171,6 +172,21 @@ def test_blocks_of_joined_windows_have_the_samples_of_their_spectra(tmp_path):
         else:
             np.testing.assert_allclose(r, direct(x[row].swapaxes(0, 1), 17, 1000, 1000 + length, [0, 1]), rtol=1e-5, atol=1e-4)
     assert 20 <= np.isfinite(R).all(axis=(1, 2)).sum() < starts.size
+
+
+def test_a_zero_of_one_input_is_not_a_lost_packet(tmp_path):
+    """Weak 4-bit inputs are often 0: with few inputs chosen, their power must not grow. One short capture, one frame."""
+    rows, rng = 3000, np.random.default_rng(6)
+    x = np.clip(np.rint(rng.normal(0, .6, (2, rows, 336, 12))), -7, 7).astype(int) & 15
+    raw = (x[0] << 4 | x[1]).astype(np.uint8)
+    raw[:, :, 11] = 0
+    raw[2000:] = 0                                                                  # filled with zeros after 2000 valid rows
+    (tmp_path / "antenna_selection.json").write_text(json.dumps({"selected_antennas": list(range(12))}))
+    write_file(tmp_path / "baseband_1_0.data", [1000], [2000], lambda i: raw.tobytes(), 12)
+    dump, power = bb.Dump(tmp_path), (np.abs(bb.VOLTAGE[raw[:2000, 7, 0]]) ** 2).mean()
+    for inputs in ([0], [11], [0, 11]):
+        for R in (dump.covariances([7], inputs, [1000], 2000)[0, 0], dump.mean_covariance([7], inputs)[0][0]):
+            np.testing.assert_allclose(np.diag(R).real, [power if a == 0 else 0 for a in inputs], rtol=2e-3)
 
 
 def test_wrong_inputs_and_metadata_are_refused(dispersed, tmp_path):
