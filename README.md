@@ -139,6 +139,7 @@ scripts/
   20_nulling_gains.py           # per-antenna power before/after eigenmode nulling (BURSTT-style) and the voltage-domain matrices M = P G^-1
   21_weight_cadence.py          # how often MVDR weights must be recomputed: excess power of stale weights per band and lag
   23_baseband_covariances.py    # raw baseband dumps: is the recording continuous (check), covariances of 1 to 100 ms as cubes (blocks, mean)
+  24_visibility_sign.py         # sign of the correlator products: two readers on one frame, fringe-rate sign on a Sun transit, synthetic run
 jobs/
   validate_mvdr.sh              # Slurm: 03_validate_mvdr sweeps (CPU node)
   build_kotekan.sh              # Slurm: build Kotekan with CUDA (GPU node)
