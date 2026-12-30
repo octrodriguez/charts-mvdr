@@ -144,6 +144,7 @@ jobs/
   analyze_window.sh             # Slurm: 05 and 06 on a correlated window (runs from a text file)
   mvdr_kotekan.sh               # Slurm: correlator + chartsMVDRBeams on a window, comparison with 13
   tracker_gains_poc.sh          # Slurm: calibration test of cudaDirectBeamTracker with known gains
+  tracker_against_numpy.sh      # Slurm: cudaDirectBeamTracker against NumPy beams, 17 option sets and the hot reload of gains
   kotekan_test_charts.sh        # Slurm: build and run Kotekan's test_charts suites (+ cal-solver workflow test)
 tests/                          # pytest suite (no external data needed)
 tools/
@@ -155,6 +156,7 @@ tools/
   compare_paired.py             # paired windows (with / without RFI): S/N relative to the clean DFT by RFI group
   apply_test_gains.py           # known quarter-turn gains on a window + charts-utils gains file
   compare_tracker_beams.py      # complex scale and residual between two tracker runs
+  tracker_against_numpy.py      # synthetic window with a known source, and tracker beams against an independent NumPy beamformer
   fig_beam_response.py          # composite beam-response figure (maps; null depth and WNG vs distance to a grating lobe, ideal model)
   fig_real_nulling.py           # real-data nulling figure: MVDR/DFT ratio and WNG per channel, several runs overlaid
   fig_beam_power.py             # beam power without (DFT) and with (MVDR) nulling from a 17_real_nulling output
@@ -308,6 +310,10 @@ python scripts/07_beam_response.py --corr-dir <run>/corr --window-dir <window_di
     --look <l> <m> --stage-npz <run>/stage_output.npz --out <out_dir>
 python scripts/15_stage_waterfall.py --rfi <run_rfi>/stage_output.npz --clean <run_clean>/stage_output.npz \
     --window-dir <window_dir> --out <out_dir>
+
+# Beams of Kotekan's Direct Beam Tracker against an independent NumPy beamformer (GPU): signs, gains, SEFD
+# weights, both kernels and the hot reload. Exit code 1 if a case is not as expected
+sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree>,LABEL=<label> jobs/tracker_against_numpy.sh
 
 # Build Kotekan and correlate a window (GPU, from trig-login01)
 sbatch --export=ALL,KOTEKAN_SRC=<kotekan_worktree> jobs/build_kotekan.sh
