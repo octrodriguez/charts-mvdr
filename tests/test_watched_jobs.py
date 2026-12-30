@@ -83,7 +83,7 @@ def test_lost_packets_of_the_other_users_that_capture(live):
     live.process(13, "kotekan -c b.yaml -b 127.0.0.1:12060", OTHER, '{"r":{"kotekan_stage":"rawFileRead"}}', metrics(1000), port=12060)
     live.process(14, "kotekan -c mine.yaml -b 127.0.0.1:12061", os.getuid(), DPDK, metrics(5000), port=12061)
     r = live.function("packet_counts")
-    assert (r.stdout.split(), r.returncode) == (["11:105", "12:7"], 0)
+    assert (r.stdout.split(), r.returncode) == (["11:100:5:0", "12:7:0:0"], 0)
 
 
 def test_no_live_kotekan_and_one_that_does_not_answer(site, tmp_path):
@@ -102,11 +102,12 @@ def test_the_file_gives_the_port_and_the_stage(site, tmp_path):
     config = tmp_path / "live.yaml"
     config.write_text("rest_server_port: 12077\nnet:\n  kotekan_stage: 'dpdkCore'\n")
     site.process(31, f"kotekan --config {config}", OTHER, counters=metrics(9), port=12077)
-    assert site.function("packet_counts").stdout.split() == ["31:9"]
+    assert site.function("packet_counts").stdout.split() == ["31:9:0:0"]
 
 
 @pytest.mark.parametrize("before,now,lost", [("none", "none", 0), ("1:100", "1:103", 3), ("1:100", "1:50", 50), ("1:100", "2:4", 4),
-                                             ("1:100 2:10", "1:0 2:90", 80), ("1:100 2:10", "2:10", 0), ("none", "1:0", 0)])
+                                             ("1:100 2:10", "1:0 2:90", 80), ("1:100 2:10", "2:10", 0), ("none", "1:0", 0),
+                                             ("1:303:303:0", "1:307:307:0", 4), ("1:5:0:0", "1:5:2:0", 2), ("1:5:9:0", "1:8:1:0", 3)])
 def test_losses_are_counted_for_each_process(before, now, lost, site):
     assert site.function(f"new_losses '{before}' '{now}'").stdout.strip() == str(lost)
 
@@ -126,6 +127,17 @@ def test_idle_threads_are_threads_of_this_machine(site):
     r = site.function("idle_threads 2")
     chosen = [int(x) for x in r.stdout.strip().split(",") if x]
     assert r.returncode == 0 and len(chosen) <= 2 and all(0 <= c < os.cpu_count() for c in chosen)
+
+
+def test_no_thread_of_the_list_to_avoid(site, tmp_path):
+    every, last = f"0-{os.cpu_count() - 1}", os.cpu_count() - 1
+    assert site.function(f"AVOID_CPUS={every} idle_threads 99").stdout.strip() == ""
+    (tmp_path / "avoid").write_text(f"{every}   # all\n")
+    site.env["AVOID_CPUS_FILE"] = str(tmp_path / "avoid")
+    assert site.function("idle_threads 99").stdout.strip() == ""
+    (tmp_path / "avoid").write_text(f"{last}\n")
+    assert str(last) not in site.function("idle_threads 99").stdout.strip().split(",")
+    assert site.function("AVOID_CPUS= avoid_cpus").stdout.strip() == ""              # set and empty: no list
 
 
 def test_the_exit_code_and_the_output_of_the_command_are_kept(live, tmp_path):

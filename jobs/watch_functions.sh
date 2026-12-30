@@ -31,14 +31,18 @@ file=$(config_file "$1")
     *'"kotekan_stage"'*) echo no ;;
   esac
 }
-packet_counts() {                             # "process:lost" of every live Kotekan that captures; empty output and code 1 if one does not answer
+packet_counts() {                             # "process:lost:missed:dropped" of every live Kotekan that captures; empty output and code 1 if one does not answer
   local p n out=
   for p in $(live_kotekan); do
     case $(captures "$p") in
       no) continue ;;
       '') return 1 ;;
     esac
-    n=$(curl -s -m 5 "http://127.0.0.1:$(metrics_port "$p")/metrics" | awk '/^kotekan_dpdk_(rx_lost_packets|nic_rx_missed|nic_rx_ring_full_dropped_packets)_total/ {s += $2; n++} END {if (n) printf "%.0f", s}')
+    n=$(curl -s -m 5 "http://127.0.0.1:$(metrics_port "$p")/metrics" | awk '
+      /^kotekan_dpdk_rx_lost_packets_total/ {a += $2; n++}
+      /^kotekan_dpdk_nic_rx_missed_total/ {b += $2; n++}
+      /^kotekan_dpdk_nic_rx_ring_full_dropped_packets_total/ {c += $2; n++}
+      END {if (n) printf "%.0f:%.0f:%.0f", a, b, c}')
     [ -z "$n" ] && return 1
     out="$out $p:$n"
   done
@@ -46,8 +50,11 @@ packet_counts() {                             # "process:lost" of every live Kot
 }
 new_losses() {                                # packets lost from the counts $1 to the counts $2, for each process apart
   awk -v a="$1" -v b="$2" 'BEGIN {           # a new process, or a counter that went back, starts from 0
-    n = split(a, x, " "); for (i = 1; i <= n; i++) {split(x[i], y, ":"); old[y[1]] = y[2]}
-    n = split(b, x, " "); for (i = 1; i <= n; i++) {split(x[i], y, ":"); s += y[2] >= old[y[1]] ? y[2] - old[y[1]] : y[2]}
+    n = split(a, x, " "); for (i = 1; i <= n; i++) {m = split(x[i], y, ":"); for (j = 2; j <= m; j++) old[y[1], j] = y[j]}
+    n = split(b, x, " "); for (i = 1; i <= n; i++) {
+      m = split(x[i], y, ":"); most = 0      # the three counters can see the same packet: the largest one, not the sum
+      for (j = 2; j <= m; j++) {d = y[j] >= old[y[1], j] ? y[j] - old[y[1], j] : y[j]; if (d > most) most = d}
+      s += most}
     printf "%.0f\n", s}'
 }
 stop_job() {                                  # end the process group $1, by force if it does not end in 10 s
@@ -84,13 +91,18 @@ describe_live() {                             # one line for each live Kotekan
     esac
   done
 }
-idle_threads() {                              # CPU threads under 15 % busy in 10 s whose core is idle too, at most $1
-  { grep '^cpu[0-9]' /proc/stat; sleep "${SAMPLE_SECONDS:-10}"; echo NEXT; grep '^cpu[0-9]' /proc/stat; echo CORES; lscpu -p=CPU,CORE | grep -v '^#'; } | awk '
+avoid_cpus() {                                # CPU threads that a job must not use: AVOID_CPUS, or else the file of this machine
+  local file=${AVOID_CPUS_FILE:-$HOME/.config/charts/avoid_cpus}
+  if [ -n "${AVOID_CPUS+set}" ]; then echo "$AVOID_CPUS"; elif [ -r "$file" ]; then sed 's/#.*//' "$file" | tr '\n' ' '; fi
+}
+idle_threads() {                              # CPU threads under 15 % busy in 10 s whose core is idle too, at most $1, without avoid_cpus
+  { grep '^cpu[0-9]' /proc/stat; sleep "${SAMPLE_SECONDS:-10}"; echo NEXT; grep '^cpu[0-9]' /proc/stat; echo CORES; lscpu -p=CPU,CORE | grep -v '^#'; } | awk -v avoid="$(avoid_cpus)" '
+    BEGIN {n = split(avoid, x, /[ ,]+/); for (i = 1; i <= n; i++) if (x[i] != "") {m = split(x[i], y, "-"); for (c = y[1] + 0; c <= y[m] + 0; c++) no[c] = 1}}
     /^NEXT/ {second = 1; next}
     /^CORES/ {cores = 1; next}
     cores {split($0, a, ","); core[a[1]] = a[2]; next}
     {id = substr($1, 4); t = 0; for (i = 2; i <= 9; i++) t += $i; free = $5 + $6
      if (!second) {t0[id] = t; f0[id] = free} else busy[id] = 100 * (1 - (free - f0[id]) / (t - t0[id] + 1e-9))}
     END {for (c in busy) if (busy[c] >= 15) used[core[c]] = 1
-         for (c in busy) if (!(core[c] in used)) print c}' | sort -nr | head -n "$1" | paste -sd,
+         for (c in busy) if (!(core[c] in used) && !(c in no)) print c}' | sort -nr | head -n "$1" | paste -sd,
 }
