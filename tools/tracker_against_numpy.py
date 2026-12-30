@@ -410,7 +410,6 @@ def cmd_rest(a):
     from solve_cal_gains import reload_kotekan_gains
     url = f"http://{REST}/direct_tracker/reload_gains"
     gains, sefd = out / G, out / S
-    rel = Path(S)                                               # a path relative to the caller
     steps = [
         ("client: SEFD + inverse", 200, lambda: reload_kotekan_gains(
             url, gains, sefd_weights_file=str(sefd), gain_weight_mode="inverse")),
@@ -418,8 +417,8 @@ def cmd_rest(a):
             url, gains, sefd_weights_file=str(sefd), gain_weight_mode="phase_only")),
         ("client: 4-column SEFD", 400, lambda: reload_kotekan_gains(
             url, gains, sefd_weights_file=str(out / "sefd_4col.npy"))),
-        ("client: relative SEFD path", 400, lambda: reload_kotekan_gains(
-            url, gains, sefd_weights_file=str(rel))),
+        ("raw POST: relative SEFD path", 400, lambda: post(
+            url, {"gains_file": str(gains), "sefd_weights_file": S})[1]),
         ("client: no SEFD argument", 200, lambda: reload_kotekan_gains(url, gains)),
         ("raw POST: sefd_weights_file ''", 200, lambda: post(
             url, {"gains_file": str(gains), "sefd_weights_file": ""})[1]),
