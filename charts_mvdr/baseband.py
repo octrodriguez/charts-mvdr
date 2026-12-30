@@ -70,6 +70,10 @@ def _frame_size(f, size, head, declared):
             h = Header(*HEADER.unpack(f.read(HEADER.size)))
             if (h.first_channel, h.n_inputs) == (head.first_channel, head.n_inputs) and size % step == 0:
                 return rows, step
+    for n_chan in (N_CHAN // 2, N_CHAN):                                # one short capture, filled with zeros to a whole frame
+        rows, rest = divmod(size - HEADER.size, n_chan * head.n_inputs)
+        if not rest and rows >= head.valid > 0:
+            return rows, size
     return None
 
 
@@ -199,18 +203,22 @@ class Dump:
         return raw.reshape(f["rows"], f["channels"].size, -1)
 
     def _read(self, f, local, columns, first, count):
-        """Bytes (count, channel, input) of the spectra first .. first + count of the first channel, and which exist."""
+        """Bytes (count, channel, input) of the spectra first .. first + count of the first channel, which spectra exist,
+        and which samples were received (count, channel): a lost packet is 0 in ALL the inputs of the dump, not only in
+        the chosen ones, because 0 is also a normal value of a 4-bit sample."""
         out, have = np.zeros((count, local.size, columns.size), np.uint8), np.zeros(count, bool)
+        received = np.zeros((count, local.size), bool)
         i = max(int(np.searchsorted(f["spectrum"], first, "right")) - 1, 0)
         while i < f["spectrum"].size and f["spectrum"][i] < first + count:
             start = int(f["spectrum"][i])
             a, b = max(first, start), min(first + count, start + int(f["valid"][i]))
             if b > a:
                 row = a - start + int(f["row"][i])
-                out[a - first:b - first] = self._frame(f, f["frame"][i])[row:row + b - a][:, local][:, :, columns]
+                x = self._frame(f, f["frame"][i])[row:row + b - a][:, local]
+                out[a - first:b - first], received[a - first:b - first] = x[:, :, columns], x.any(axis=2)
                 have[a - first:b - first] = True
             i += 1
-        return out, have
+        return out, have, received
 
     def covariances(self, channels, inputs, starts, length, blocks_at_once=100):
         """Mean of v v^H over `length` spectra from each start: complex64 (block, channel, input, input).
@@ -227,9 +235,9 @@ class Dump:
             for shift in np.unique(f["shift"][local]):
                 same = f["shift"][local] == shift
                 for run in runs:
-                    b, have = self._read(f, local[same], columns, int(starts[run[0]] - shift), run.size * length)
+                    b, have, received = self._read(f, local[same], columns, int(starts[run[0]] - shift), run.size * length)
                     b, have = b.reshape(run.size, length, -1, columns.size), have.reshape(run.size, length).all(axis=1)
-                    n = np.sum(np.any(b != 0, axis=3), axis=1)                          # lost packets are all zeros
+                    n = received.reshape(run.size, length, -1).sum(axis=1)
                     v = np.moveaxis(VOLTAGE[b], 1, 3)                                   # (block, channel, input, time)
                     R = v @ np.conj(np.swapaxes(v, 2, 3)) / np.maximum(n, 1)[:, :, None, None]
                     R[~(have[:, None] & (n > length // 2))] = np.nan
@@ -249,10 +257,10 @@ class Dump:
             local, acc, n = channels[here] - f["channels"][0], 0, 0
             rows = np.bincount(f["frame"], f["valid"]).astype(int)                      # rows with data in each frame
             for i in range(0, rows.size, every):
-                b = self._frame(f, i)[:rows[i]][:, local][:, :, columns]
-                v = np.moveaxis(VOLTAGE[b], 0, 2)                                       # (channel, input, row)
+                x = self._frame(f, i)[:rows[i]][:, local]
+                v = np.moveaxis(VOLTAGE[x[:, :, columns]], 0, 2)                        # (channel, input, row)
                 acc = acc + v @ np.conj(np.swapaxes(v, 1, 2))
-                n = n + np.sum(np.any(b != 0, axis=2), axis=0)
+                n = n + x.any(axis=2).sum(axis=0)
             ok = n > 0
             out[here[ok]] = acc[ok] / n[ok, None, None]
         f = self.files[0]
