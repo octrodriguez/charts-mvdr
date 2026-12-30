@@ -189,6 +189,26 @@ def test_a_zero_of_one_input_is_not_a_lost_packet(tmp_path):
             np.testing.assert_allclose(np.diag(R).real, [power if a == 0 else 0 for a in inputs], rtol=2e-3)
 
 
+@pytest.mark.parametrize("n_chan", [336, 672])
+def test_number_of_channels_of_a_short_capture_filled_with_zeros(n_chan, tmp_path):
+    raw = np.zeros((100, n_chan, 2), dtype=np.uint8)
+    raw[:40] = 0x11
+    write_file(tmp_path / "baseband_1_0.data", [1000], [40], lambda i: raw.tobytes(), 2)
+    assert bb.read_headers(tmp_path / "baseband_1_0.data")[:2] == (100, bb.HEADER.size + raw.size)
+
+
+def test_broken_headers_are_not_a_short_capture(tmp_path):
+    """8 frames of 100 rows and 2 inputs: 7 headers are 672 bytes, one row, so the size also fits one frame of 801 rows."""
+    path = tmp_path / "baseband_1_0.data"
+    write_file(path, [1000 + 100 * i for i in range(8)], [100] * 8, lambda i: bytes([7]) * (100 * 336 * 2), 2)
+    raw, step = bytearray(path.read_bytes()), bb.HEADER.size + 100 * 336 * 2
+    for i in range(1, 8):
+        raw[i * step:i * step + bb.HEADER.size] = bytes([255]) * bb.HEADER.size
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="whole frames"):
+        bb.read_headers(path)
+
+
 def test_wrong_inputs_and_metadata_are_refused(dispersed, tmp_path):
     folder, *_ = dispersed
     with pytest.raises(ValueError, match="not in the dump"):
