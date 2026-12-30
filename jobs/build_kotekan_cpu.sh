@@ -16,11 +16,11 @@ CHECK=${CHECK_SECONDS:-20}
 
 if [ -e "$TREE" ]; then echo "STOP: $TREE exists, nothing was started"; exit 2; fi
 describe_live
-FIRST=$(lost_packets)
-if [ -z "$FIRST" ]; then echo "STOP: the counters of a live Kotekan cannot be read, nothing was started"; exit 2; fi
+if ! FIRST=$(packet_counts); then echo "STOP: the counters of a live Kotekan cannot be read, nothing was started"; exit 2; fi
 CPUS=$(idle_threads "${THREADS:-6}")
 COUNT=$(tr ',' '\n' <<< "$CPUS" | grep -c .)
-echo "$(date -u '+%F %H:%M:%S') UTC, lost packets until now: $FIRST, idle CPU threads to use: ${CPUS:-none}"
+echo "$(date -u '+%F %H:%M:%S') UTC, lost packets until now (process:number):$FIRST; idle CPU threads to use: ${CPUS:-none}"
+if [ "$(lost_since "$FIRST")" != 0 ]; then echo "STOP: the live Kotekan is losing packets now, nothing was started"; exit 2; fi
 if [ "$COUNT" -lt 2 ]; then echo "STOP: fewer than 2 idle CPU threads, nothing was started"; exit 2; fi
 
 GIT_LFS_SKIP_SMUDGE=1 git -C "$CLONE" worktree add -q --detach "$TREE" "$COMMIT" || exit 2
@@ -31,20 +31,10 @@ set -m                                        # the build gets its own process g
 nice -n 19 ionice -c3 taskset -c "$CPUS" bash -c "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DWERROR=OFF -DUSE_CUDA=OFF -DUSE_DPDK=OFF -DUSE_HDF5=OFF > cmake.log 2>&1 && cmake --build build -j $COUNT --target kotekan > build.log 2>&1" < /dev/null &
 JOB=$!
 set +m
-trap 'kill -- -$JOB 2> /dev/null; echo "stopped by the user"; exit 130' INT TERM
-while kill -0 "$JOB" 2> /dev/null; do
-  for ((i = 0; i < CHECK; i++)); do sleep 1; kill -0 "$JOB" 2> /dev/null || break; done
-  if ! NOW=$(lost_packets) || [ -z "$NOW" ]; then continue; fi
-  if [ "$NOW" -lt "$FIRST" ]; then echo "the live Kotekan started again: its counters are now at $NOW"; FIRST=$NOW; fi
-  if [ "$NOW" -gt "$FIRST" ]; then
-    kill -- -"$JOB" 2> /dev/null
-    echo "STOPPED after $SECONDS s: the live Kotekan lost $((NOW - FIRST)) packets"
-    exit 3
-  fi
-done
+trap 'stop_job "$JOB"; echo "stopped by the user"; exit 130' INT TERM
+watch_job "$JOB" "$FIRST" "$CHECK" || exit 3
 wait "$JOB"; CODE=$?
-NOW=$(lost_packets)
-echo "build exit code $CODE after $((SECONDS / 60)) min $((SECONDS % 60)) s; packets lost by the live Kotekan: $([ -n "$NOW" ] && echo $((NOW - FIRST)) || echo unknown)"
+echo "build exit code $CODE after $((SECONDS / 60)) min $((SECONDS % 60)) s; packets lost by the live Kotekan: $(lost_since "$FIRST")"
 BIN=$TREE/build/kotekan/kotekan
 if [ "$CODE" != 0 ] || [ ! -x "$BIN" ]; then grep -n -i 'error' cmake.log build.log 2> /dev/null | head -n 12; exit 1; fi
 if ldd "$BIN" 2>&1 | grep 'not found'; then echo "FAILED: a library is missing"; exit 1; fi
