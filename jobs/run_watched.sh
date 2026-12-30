@@ -32,7 +32,9 @@ echo "started $(date -u '+%F %H:%M:%S') UTC on CPU threads $CPUS, log $LOG (one 
 while kill -0 "$JOB" 2> /dev/null; do
   for ((i = 0; i < CHECK; i++)); do sleep 1; kill -0 "$JOB" 2> /dev/null || break; done
   printf .
-  if N=$(lost_packets) && [ -n "$N" ] && [ "$N" -gt "$FIRST" ]; then
+  if ! N=$(lost_packets) || [ -z "$N" ]; then continue; fi
+  if [ "$N" -lt "$FIRST" ]; then echo; echo "the live Kotekan started again: its counters are now at $N"; FIRST=$N; fi
+  if [ "$N" -gt "$FIRST" ]; then
     kill -- -"$JOB" 2> /dev/null
     echo; echo "STOPPED after $SECONDS s: the live Kotekan lost $((N - FIRST)) packets"
     exit 3
