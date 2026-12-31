@@ -12,9 +12,9 @@ solution.
 
 With --interp-gains the channels without a solution (usually the RFI channels flagged in
 the calibration) are filled as in 17_real_nulling.py (charts_mvdr.tracking.
-interpolate_gains: amplitude and unwrapped phase linear in channel, edges per
---gain-edge), so that a beamformer can still form beams there; otherwise those channels
-stay NaN and the consumers drop every antenna in them.
+interpolate_gains: amplitude and unwrapped phase linear in channel, without the delay of
+each antenna, edges per --gain-edge), so that a beamformer can still form beams there;
+otherwise those channels stay NaN and the consumers drop every antenna in them.
 
 The width is --num-inputs, or array.n_antennas of a run metadata file (--run-metadata),
 i.e. the number of signal inputs of the correlator: one column per input, whatever the

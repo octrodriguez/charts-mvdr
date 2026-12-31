@@ -111,6 +111,94 @@ def test_interpolate_gains_edges():
         tracking.interpolate_gains(gap, freqs, edge="cubic")
 
 
+MHZ = 300.0 + 0.3 * np.arange(672)
+
+
+def _worst_phase(out, truth, where):
+    return np.degrees(np.max(np.abs(np.angle(out[where] / truth[where]))))
+
+
+def _delayed(tau_ns, noise=0.0, seed=0):
+    """Gains with a delay for each antenna, a slow amplitude, and noise relative to the gain."""
+    tau, rng = np.atleast_1d(tau_ns) * 1e-3, np.random.default_rng(seed)
+    truth = (1 + 0.001 * (MHZ - 300))[:, None] * np.exp(2j * np.pi * np.outer(MHZ, tau) + 0.7j)
+    e = rng.standard_normal(truth.shape) + 1j * rng.standard_normal(truth.shape)
+    return truth, truth * (1 + noise / np.sqrt(2) * e)
+
+
+@pytest.mark.parametrize("abscissa", ["MHz", "channel"])
+@pytest.mark.parametrize("noise", [0.0, 0.02])
+@pytest.mark.parametrize("gap,taus", [((430, 478), (5, 12, 30, 150, -150)), ((357.5, 380), (30, -30, 150))])
+def test_interpolate_gains_long_delays(gap, taus, noise, abscissa):
+    """Gaps where the phase turns many times: the delay is taken out first (task T038)."""
+    truth, g = _delayed(taus, noise)
+    miss = (MHZ >= gap[0]) & (MHZ < gap[1])
+    g[miss] = np.nan
+    x = MHZ if abscissa == "MHz" else np.arange(672.0)
+    out, filled = tracking.interpolate_gains(g, x)
+    assert np.array_equal(filled, np.repeat(miss[:, None], len(taus), axis=1))
+    assert np.array_equal(out[~miss], g[~miss])                       # solved channels: bit for bit
+    assert _worst_phase(out, truth, miss) < (5 if noise else 1e-6)
+    assert np.allclose(np.abs(out[miss]), np.abs(truth[miss]), rtol=0.1 if noise else 1e-9)
+    old, _ = tracking.interpolate_gains_with_delay(g, x)              # the rule before, still in the stage
+    assert _worst_phase(old[:, -1:], truth[:, -1:], miss) > 90
+
+
+@pytest.mark.parametrize("noise", [0.0, 0.02])
+def test_interpolate_gains_ten_solved_channels(noise):
+    """Five channels at each side of 48 MHz are enough for 150 ns; the rest of the band is left as NaN."""
+    truth, g = _delayed([12, 30, 150], noise, seed=1)
+    inside = (MHZ > 430) & (MHZ < 478)
+    side = np.flatnonzero(inside)[[0, -1]]
+    solved = np.r_[side[0] - 5:side[0], side[1] + 1:side[1] + 6]
+    g[np.setdiff1d(np.arange(672), solved)] = np.nan
+    out, _ = tracking.interpolate_gains(g, MHZ, edge="nan")
+    assert _worst_phase(out, truth, inside) < (5 if noise else 1e-6)
+
+
+def test_interpolate_gains_few_solved_channels():
+    """With 2 or 3 channels several delays fit, so none is taken out: the result of before."""
+    for solved in ([400, 600], [100, 400, 600], [431, 432, 594]):
+        for tau in (0.5, 5.0):
+            _, g = _delayed([tau] * 100, 0.02, seed=2)            # 100 draws of the noise
+            g[np.setdiff1d(np.arange(672), solved)] = np.nan
+            out, filled = tracking.interpolate_gains(g, MHZ)
+            old, _ = tracking.interpolate_gains_with_delay(g, MHZ)
+            assert filled.sum() == 100 * (672 - len(solved))
+            np.testing.assert_allclose(out, old, rtol=1e-9)
+
+
+def test_interpolate_gains_solved_values_and_zeros():
+    truth, g = _delayed([150, 30], 0.02)
+    out, filled = tracking.interpolate_gains(g, MHZ)                  # nothing missing
+    assert np.array_equal(out, g) and not filled.any()
+    g[100:110, 0] = 0                                                 # a gain of 0 is a missing one
+    out, filled = tracking.interpolate_gains(g, MHZ)
+    assert filled[100:110, 0].all() and filled.sum() == 10
+    assert _worst_phase(out, truth, filled) < 5 and np.array_equal(out[~filled], g[~filled])
+    g[:, 1] = 0                                                       # an input with gain 0
+    with pytest.raises(ValueError, match="antenna index 1"):
+        tracking.interpolate_gains(g, MHZ)
+    with pytest.raises(ValueError, match="increasing"):
+        tracking.interpolate_gains(g[:, :1], MHZ[::-1])
+
+
+def test_interpolate_gains_edges_long_delay():
+    """The three modes of edge with 150 ns, and a gap inside at the same time."""
+    truth, g = _delayed([150])
+    lo, hi, mid = MHZ < 310, MHZ >= 478, (MHZ >= 400) & (MHZ < 448)
+    g[lo | hi | mid] = np.nan
+    out, filled = tracking.interpolate_gains(g, MHZ)
+    assert filled[lo | hi | mid].all() and _worst_phase(out, truth, lo | hi | mid) < 1e-6
+    first, last = np.flatnonzero(~lo)[0], np.flatnonzero(~hi)[-1]
+    near, _ = tracking.interpolate_gains(g, MHZ, edge="nearest")
+    assert np.allclose(near[lo], g[first]) and np.allclose(near[hi], g[last])
+    assert _worst_phase(near, truth, mid) < 1e-6
+    nan, filled = tracking.interpolate_gains(g, MHZ, edge="nan")
+    assert np.isnan(nan[lo | hi]).all() and not filled[lo | hi].any()
+    assert _worst_phase(nan, truth, mid) < 1e-6
+
+
 def test_write_sidecar(tmp_path):
     p = tracking.write_sidecar(tmp_path / "gains_20261027T135000Z.npy", calibrator="sun", ref_ant=0,
                                antennas=[0, 5], notes="test")

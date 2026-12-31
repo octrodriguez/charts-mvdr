@@ -178,7 +178,7 @@ def test_load_gains_antenna_subset(tmp_path):
 
 
 def test_interpolate_missing_gains(tmp_path):
-    """Same rule as tracking.interpolate_gains (and chartsMvdr::interpolate_missing_gains):
+    """Same rule as chartsMvdr::interpolate_missing_gains (tracking.interpolate_gains_with_delay):
     exact for a delay with linear amplitude inside the solved range, nearest amplitude and
     edge-delay phase outside; antennas with fewer than two solved channels unchanged."""
     from charts_mvdr.stage_reference import interpolate_missing_gains
@@ -198,6 +198,23 @@ def test_interpolate_missing_gains(tmp_path):
     np.save(tmp_path / "g.npy", g.astype(np.complex64))
     np.testing.assert_allclose(load_gains(tmp_path / "g.npy", interpolate=True)[:, 0],
                                out[:, 0], rtol=1e-6)
+
+
+def test_interpolate_missing_gains_keeps_the_delay_as_the_stage():
+    """0.3 turns per channel and 3 missing channels: 1.2 turns across the gap, that the stage takes
+    as 0.2. The middle channel is then half a turn away from the truth, which
+    tracking.interpolate_gains finds. This module must not take that until the stage does."""
+    from charts_mvdr import tracking
+    from charts_mvdr.stage_reference import interpolate_missing_gains
+
+    f = np.arange(20)
+    truth = 2 * np.exp(2j * np.pi * 0.3 * f)[:, None]
+    g = truth.copy()
+    g[10:13] = np.nan
+    out, n = interpolate_missing_gains(g)
+    assert n == 3
+    np.testing.assert_allclose(out[11], -truth[11], atol=1e-12)
+    np.testing.assert_allclose(tracking.interpolate_gains(g, f)[0], truth, atol=1e-12)
 
 
 @pytest.mark.parametrize("fmt", [1, 2])

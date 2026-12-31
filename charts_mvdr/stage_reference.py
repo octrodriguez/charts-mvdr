@@ -114,19 +114,21 @@ def load_gains(path, channels=None, n_ant: int | None = None, conjugate: bool = 
 def interpolate_missing_gains(g, n_edge: int = 20):
     """Fill missing gains (non-finite or zero) per antenna along the rows, as the stage.
 
-    tracking.interpolate_gains(edge="linear", n_edge) with the channel index as abscissa,
-    applied to every antenna with at least two solved channels and at least one missing;
+    tracking.interpolate_gains_with_delay(edge="linear", n_edge) with the channel index as
+    abscissa: the stage does not take out the delay of each antenna, so a gap where the phase
+    changes by more than half a turn is filled wrong (tracking.interpolate_gains corrects it).
+    It is applied to every antenna with at least two solved channels and at least one missing;
     other antennas are left unchanged. Returns (filled gains, number of channels changed).
     """
-    from .tracking import interpolate_gains
+    from .tracking import interpolate_gains_with_delay
 
     g = np.array(g, dtype=np.complex128)
     solved = np.isfinite(g) & (g != 0)
     cols = [a for a in range(g.shape[1]) if 2 <= solved[:, a].sum() < g.shape[0]]
     changed = np.zeros(g.shape[0], dtype=bool)
     if cols:
-        filled, mask = interpolate_gains(g[:, cols], np.arange(g.shape[0], dtype=float),
-                                         edge="linear", n_edge=n_edge)
+        filled, mask = interpolate_gains_with_delay(
+            g[:, cols], np.arange(g.shape[0], dtype=float), edge="linear", n_edge=n_edge)
         g[:, cols] = filled
         changed = mask.any(axis=1)
     return g, int(changed.sum())

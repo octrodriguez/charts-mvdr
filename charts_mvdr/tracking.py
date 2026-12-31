@@ -9,9 +9,10 @@ the white-noise gain WNG = N ||w||^2 of the MVDR weights (0 dB for DFT).
 
 `interpolate_gains` fills channels without a gain solution (flagged during
 calibration) by linear interpolation of amplitude and unwrapped phase across
-frequency, so that RFI channels, which are usually flagged in the calibration,
-can still be beamformed with calibrated steering. Interpolated channels are
-returned in a mask: results there depend on the gains being smooth.
+frequency, after taking out the delay of each antenna, so that RFI channels,
+which are usually flagged in the calibration, can still be beamformed with
+calibrated steering. Interpolated channels are returned in a mask: results there
+depend on the gains being smooth.
 
 `expand_gains` places the columns of a calibration solution (one per solved
 antenna) at their logical inputs of a full-width array, NaN elsewhere: the
@@ -26,6 +27,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from scipy.special import stdtrit
 
 from .beamforming import positive_definite, reference_eigenvalue, steering_vectors
 from .stage_reference import window_indices
@@ -38,8 +40,95 @@ SIDECAR_KEYS = ("created_utc", "valid_from_utc", "valid_to_utc", "calibrator", "
 EDGE_MODES = ("linear", "nearest", "nan")
 
 
+def _delay_grid(u, x, delays):
+    """|sum_f u(f, a) exp(-2 pi i d x_f)| for each delay d (rows) and antenna a, in blocks of delays."""
+    return np.concatenate([np.abs(np.exp(-2j * np.pi * np.outer(d, x)) @ u)
+                           for d in np.array_split(delays, delays.size // 512 + 1)])
+
+
+def gain_delays(g, freqs):
+    """Delay of each antenna (n_ant,), in turns per unit of freqs (us if freqs is in MHz).
+
+    It is the peak of the delay spectrum of the phases of the solved channels, searched over
+    +-0.5 / (smallest channel spacing): beyond that the channels cannot tell two delays apart.
+    Where more than one peak explains the phases (Student's t of 1e-4 against the best one, for
+    the scatter that it leaves) the answer is 0: the channels do not say which delay it is. That
+    happens with few solved channels (always with 2) and with evenly spaced ones.
+    """
+    g = np.asarray(g, dtype=np.complex128)
+    x = np.asarray(freqs, dtype=float)
+    x = x - x[0]
+    spacing = np.diff(x)
+    if not np.all(spacing > 0):
+        raise ValueError("freqs must be increasing")
+    ok = np.isfinite(g) & (g != 0)
+    u = np.zeros_like(g)
+    u[ok] = np.exp(1j * np.angle(g[ok]))
+    step = 1 / (8 * x[-1])                                  # 8 points in the width of a peak
+    m = int(np.ceil(0.5 / spacing.min() / step)) + 1        # one more, so that a peak at the end is a local maximum
+    grid = step * np.arange(-m, m + 1)
+    S = _delay_grid(u, x, grid)
+    out = np.zeros(g.shape[1])
+    for a in range(g.shape[1]):
+        n = int(ok[:, a].sum())
+        if n < 3:
+            continue
+        xa, ua, s = x[ok[:, a]], u[ok[:, a], a], S[:, a] / n
+        same = 1 + stdtrit(n - 2, 1 - 0.5e-4) ** 2 / (n - 2)
+        # the grid misses the top of a peak by 1 - cos(pi / 16) < 0.02 at most
+        near = 1 - s[1:-1] <= (1 - s.max()) * same + 0.02
+        peaks = grid[1:-1][near & (s[1:-1] >= s[:-2]) & (s[1:-1] >= s[2:])]
+
+        def phases(d, xa=xa, ua=ua):
+            """Phasors without the delays d, and 1 - |their mean|: half the variance of the phase left."""
+            r = ua * np.exp(-2j * np.pi * np.outer(d, xa))
+            return r, 1 - np.abs(r.mean(axis=1))
+
+        xc = xa - xa.mean()
+        r, left = phases(peaks)
+        for _ in range(2):                                  # to the top of each peak: a straight line through that phase
+            line = np.angle(r * r.mean(axis=1, keepdims=True).conj()) @ xc / (xc @ xc)
+            moved = peaks + line / (2 * np.pi)
+            new = phases(moved)[1]
+            peaks, left = np.where(new < left, moved, peaks), np.minimum(new, left)
+            r = phases(peaks)[0]
+        peaks = peaks[left <= left.min() * same + 1e-12]
+        out[a] = peaks[0] if peaks.size == 1 else 0
+    return out
+
+
 def interpolate_gains(g, freqs, edge: str = "linear", n_edge: int = 20):
-    """Fill NaN gains per antenna: linear in amplitude and in unwrapped phase.
+    """Fill NaN gains per antenna: linear in amplitude and in unwrapped phase, without the delay.
+
+    The delay of each antenna (gain_delays) is taken out before and put back after
+    interpolate_gains_with_delay, which holds the arguments, the edges and the returned values.
+    Without this step the phase turns more than half a turn inside a gap when
+    delay x gap > 0.5 (10 ns in 48 MHz), and the unwrapping takes a wrong slope.
+    Solved channels are returned unchanged. Where the solved channels do not single out one
+    delay (gain_delays) the delay stays in, and a long one in a wide gap is still filled wrong.
+    """
+    g = np.asarray(g, dtype=np.complex128)
+    freqs = np.asarray(freqs, dtype=float)
+    ok = np.isfinite(g) & (g != 0)
+    if ok.all() or (ok.sum(axis=0) < 2).any():              # nothing to fill, or the error of the rule below
+        return interpolate_gains_with_delay(g, freqs, edge, n_edge)
+    turn = np.exp(2j * np.pi * np.outer(freqs - freqs[0], gain_delays(g, freqs)))
+    flat = g.copy()
+    flat[ok] *= turn[ok].conj()
+    flat, filled = interpolate_gains_with_delay(flat, freqs, edge, n_edge)
+    if edge == "nearest":                                   # beyond the edges, the phase of the edge channel
+        rows = np.arange(freqs.size)[:, None]
+        turn = np.take_along_axis(turn, np.clip(rows, ok.argmax(axis=0), rows[-1] - ok[::-1].argmax(axis=0)), axis=0)
+    out = g.copy()
+    out[filled] = (flat * turn)[filled]
+    return out, filled
+
+
+def interpolate_gains_with_delay(g, freqs, edge: str = "linear", n_edge: int = 20):
+    """The rule of chartsMvdr::interpolate_missing_gains in Kotekan: the delay stays in the phase.
+
+    Right only while the phase changes by less than half a turn in each gap. Use
+    interpolate_gains, except to reproduce the stage (stage_reference).
 
     g: (n_freq, n_ant) complex with NaN where there is no solution; freqs
     increasing. Gaps between solved channels are interpolated. Channels outside
